@@ -29,17 +29,24 @@ def test_help_lists_subcommands(capsys: pytest.CaptureFixture[str]) -> None:
         assert command in out
 
 
-def test_migrate_upgrades_with_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[str, str, str]] = []
+def _record_migration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, str, str, str | None]]:
+    calls: list[tuple[str, str, str, str | None]] = []
 
     def record_upgrade(
-        *, admin_url: SecretStr, app_role_password: SecretStr, maintenance_role_password: SecretStr
+        *,
+        admin_url: SecretStr,
+        app_role_password: SecretStr,
+        maintenance_role_password: SecretStr,
+        monitor_role_password: SecretStr | None = None,
     ) -> None:
         calls.append(
             (
                 admin_url.get_secret_value(),
                 app_role_password.get_secret_value(),
                 maintenance_role_password.get_secret_value(),
+                None if monitor_role_password is None else monitor_role_password.get_secret_value(),
             )
         )
 
@@ -48,9 +55,32 @@ def test_migrate_upgrades_with_settings(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("SOURCEHAVEN_ADMIN_DATABASE_URL", "postgresql+psycopg://admin:a@db/x")
     monkeypatch.setenv("SOURCEHAVEN_APP_ROLE_PASSWORD", "app-secret")
     monkeypatch.setenv("SOURCEHAVEN_MAINTENANCE_ROLE_PASSWORD", "maintenance-secret")
+    monkeypatch.delenv("SOURCEHAVEN_MONITOR_ROLE_PASSWORD", raising=False)
+    return calls
+
+
+def test_migrate_upgrades_with_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, str, str | None]] = _record_migration(monkeypatch)
 
     assert main(["migrate"]) == 0
-    assert calls == [("postgresql+psycopg://admin:a@db/x", "app-secret", "maintenance-secret")]
+    assert calls == [
+        ("postgresql+psycopg://admin:a@db/x", "app-secret", "maintenance-secret", None)
+    ]
+
+
+def test_migrate_passes_the_optional_monitor_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, str, str | None]] = _record_migration(monkeypatch)
+    monkeypatch.setenv("SOURCEHAVEN_MONITOR_ROLE_PASSWORD", "monitor-secret")
+
+    assert main(["migrate"]) == 0
+    assert calls == [
+        (
+            "postgresql+psycopg://admin:a@db/x",
+            "app-secret",
+            "maintenance-secret",
+            "monitor-secret",
+        )
+    ]
 
 
 @pytest.mark.parametrize(

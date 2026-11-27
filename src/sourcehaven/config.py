@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     # Applied to the database roles by `sourcehaven migrate`.
     app_role_password: SecretStr | None = None
     maintenance_role_password: SecretStr | None = None
+    monitor_role_password: SecretStr | None = None
 
     # Address of the reverse proxy whose X-Forwarded-* headers uvicorn trusts.
     trusted_proxy: str = "127.0.0.1"
@@ -112,6 +113,7 @@ class Settings(BaseSettings):
             "admin_database_url": self.admin_database_url,
             "app_role_password": self.app_role_password,
             "maintenance_role_password": self.maintenance_role_password,
+            "monitor_role_password": self.monitor_role_password,
         }
         for name, secret in credentials.items():
             if secret is not None and PLACEHOLDER_MARKER in secret.get_secret_value():

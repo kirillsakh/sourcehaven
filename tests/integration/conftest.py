@@ -65,10 +65,12 @@ def database_urls() -> Iterator[TestDatabaseUrls]:
         maintenance_password: SecretStr = _environment_secret(
             "SOURCEHAVEN_MAINTENANCE_ROLE_PASSWORD"
         )
+        monitor_password: SecretStr = _environment_secret("SOURCEHAVEN_MONITOR_ROLE_PASSWORD")
         upgrade_database(
             admin_url=_secret_url(admin_url),
             app_role_password=app_password,
             maintenance_role_password=maintenance_password,
+            monitor_role_password=monitor_password,
         )
         yield TestDatabaseUrls(
             app=_secret_url(
@@ -78,6 +80,11 @@ def database_urls() -> Iterator[TestDatabaseUrls]:
                 admin_url.set(
                     username="sourcehaven_maintenance",
                     password=maintenance_password.get_secret_value(),
+                )
+            ),
+            monitor=_secret_url(
+                admin_url.set(
+                    username="sourcehaven_monitor", password=monitor_password.get_secret_value()
                 )
             ),
             admin=_secret_url(admin_url),

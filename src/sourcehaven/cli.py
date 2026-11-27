@@ -74,6 +74,7 @@ def migrate(settings: Settings) -> int:
         admin_url=admin_url,
         app_role_password=app_password,
         maintenance_role_password=maintenance_password,
+        monitor_role_password=settings.monitor_role_password,
     )
     print("sourcehaven migrate: database is at the latest revision", file=sys.stderr)
     return 0

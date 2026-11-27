@@ -24,6 +24,7 @@ class TestDatabaseUrls:
 
     app: SecretStr
     maintenance: SecretStr
+    monitor: SecretStr
     admin: SecretStr
 
 

@@ -7,7 +7,7 @@ from uuid import UUID, uuid7
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from psycopg.errors import ForeignKeyViolation
+from psycopg.errors import ForeignKeyViolation, InsufficientPrivilege
 from pydantic import SecretStr
 from sqlalchemy import (
     Connection,
@@ -143,6 +143,24 @@ async def test_roles_can_log_in_and_only_maintenance_bypasses_rls(
     assert await role_attribute(admin, "sourcehaven_maintenance", "rolcanlogin") is True
     assert await role_attribute(admin, "sourcehaven_maintenance", "rolbypassrls") is True
     assert await role_attribute(admin, "sourcehaven_maintenance", "rolsuper") is False
+
+
+async def test_monitor_role_reads_statistics_but_no_visitor_table(
+    database_urls: TestDatabaseUrls,
+) -> None:
+    admin: SecretStr = database_urls.admin
+    assert await role_attribute(admin, "sourcehaven_monitor", "rolcanlogin") is True
+    assert await role_attribute(admin, "sourcehaven_monitor", "rolsuper") is False
+    assert await role_attribute(admin, "sourcehaven_monitor", "rolbypassrls") is False
+
+    async with admin_connection(database_urls.monitor) as connection:
+        databases: int | None = await connection.scalar(
+            text("SELECT count(*) FROM pg_stat_database")
+        )
+        assert databases is not None and databases > 0
+        with pytest.raises(DBAPIError) as denied:
+            await connection.execute(text("SELECT 1 FROM documents"))
+    assert isinstance(denied.value.orig, InsufficientPrivilege)
 
 
 def _password(url: SecretStr) -> SecretStr:

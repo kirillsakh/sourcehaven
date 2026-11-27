@@ -24,6 +24,7 @@ SECRET_FIELDS: tuple[str, ...] = (
     "admin_database_url",
     "app_role_password",
     "maintenance_role_password",
+    "monitor_role_password",
 )
 
 
