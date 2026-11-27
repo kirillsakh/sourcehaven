@@ -302,7 +302,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (mountpoint) (1 - node_filesystem_avail_bytes{host=\"$host\",fstype!~\"tmpfs|overlay\"} / node_filesystem_size_bytes{host=\"$host\",fstype!~\"tmpfs|overlay\"})",
+          "expr": "max by (mountpoint) (1 - node_filesystem_avail_bytes{host=\"$host\",fstype!~\"tmpfs|overlay|fuse\\\\..+\"} / node_filesystem_size_bytes{host=\"$host\",fstype!~\"tmpfs|overlay|fuse\\\\..+\"})",
           "legendFormat": "{{mountpoint}}",
           "range": true,
           "instant": false,
@@ -414,7 +414,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "short",
           "custom": {
             "drawStyle": "line",
             "lineWidth": 1,

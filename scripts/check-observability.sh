@@ -134,7 +134,7 @@ for _ in $(seq "$GRAFANA_STARTUP_SECONDS"); do
     if [[ "$(docker inspect -f '{{.State.Running}}' "$GRAFANA_CONTAINER")" != "true" ]]; then
         break
     fi
-    if curl -fsS "$GRAFANA_URL/api/health" >/dev/null 2>&1; then
+    if curl -fsS --max-time 5 "$GRAFANA_URL/api/health" >/dev/null 2>&1; then
         grafana_ready=true
         break
     fi
@@ -146,7 +146,7 @@ if [[ "$grafana_ready" != "true" ]]; then
 fi
 
 grafana_get() {
-    curl -fsS -u admin:admin "$GRAFANA_URL$1"
+    curl -fsS --max-time 30 -u admin:admin "$GRAFANA_URL$1"
 }
 
 for uid in "${DATASOURCE_UIDS[@]}"; do
@@ -173,5 +173,39 @@ missing="$(
     grafana_get "/api/v1/provisioning/alert-rules" | missing_values title "${ALERT_RULE_TITLES[@]}"
 )" || fail "could not list the provisioned alert rules"
 [[ -z "$missing" ]] || fail "alert rules not provisioned: ${missing//$'\n'/, }"
+
+# Provisioning accepts an alert expression that cannot be parsed; it only fails at evaluation. So
+# each rule's queries and expressions are run once through /api/ds/query, where Grafana parses the
+# expressions before it queries the (unreachable) data sources. Only a parse error fails here.
+grafana_get "/api/v1/provisioning/alert-rules" | python3 -I -c '
+import base64
+import json
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1] + "/api/ds/query"
+auth = "Basic " + base64.b64encode(b"admin:admin").decode()
+failed = False
+for rule in json.load(sys.stdin):
+    queries = [
+        {**item["model"], "refId": item["refId"], "datasource": {"uid": item["datasourceUid"]}}
+        for item in rule["data"]
+    ]
+    body = json.dumps({"from": "now-15m", "to": "now", "queries": queries}).encode()
+    request = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json", "Authorization": auth}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            text = response.read().decode()
+    except urllib.error.HTTPError as error:
+        text = error.read().decode()
+    if "sse.parseError" in text:
+        failed = True
+        title = rule["title"]
+        print(f"{title}: {text}")
+sys.exit(1 if failed else 0)
+' "$GRAFANA_URL" >&2 || fail "an alert rule expression does not parse"
 
 echo "observability config check passed"

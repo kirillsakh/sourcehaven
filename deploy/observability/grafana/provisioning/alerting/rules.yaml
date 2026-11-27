@@ -180,7 +180,7 @@ groups:
             datasourceUid: prometheus
             model:
               refId: A
-              expr: 'max(1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes) > 0.85'
+              expr: 'max(1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|fuse\\..+"} / node_filesystem_size_bytes) > 0.85'
               instant: true
           - refId: B
             datasourceUid: __expr__

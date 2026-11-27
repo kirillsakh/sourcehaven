@@ -944,7 +944,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (host, mountpoint) (1 - node_filesystem_avail_bytes{host=~\"$host\",fstype!~\"tmpfs|overlay\"} / node_filesystem_size_bytes{host=~\"$host\",fstype!~\"tmpfs|overlay\"})",
+          "expr": "max by (host, mountpoint) (1 - node_filesystem_avail_bytes{host=~\"$host\",fstype!~\"tmpfs|overlay|fuse\\\\..+\"} / node_filesystem_size_bytes{host=~\"$host\",fstype!~\"tmpfs|overlay|fuse\\\\..+\"})",
           "legendFormat": "{{host}} {{mountpoint}}",
           "range": true,
           "instant": false,
