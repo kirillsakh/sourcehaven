@@ -2,7 +2,9 @@ import io
 import json
 import logging
 import sys
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
+from types import TracebackType
 
 import pytest
 
@@ -18,7 +20,13 @@ def restore_root_logger() -> Iterator[None]:
     watched: dict[str, int] = {
         name: logging.getLogger(name).level for name in ("httpx", "httpx2", "httpcore")
     }
+    excepthook: Callable[[type[BaseException], BaseException, TracebackType | None], object] = (
+        sys.excepthook
+    )
+    thread_excepthook: Callable[[threading.ExceptHookArgs], object] = threading.excepthook
     yield
+    sys.excepthook = excepthook
+    threading.excepthook = thread_excepthook
     root.handlers[:] = handlers
     root.setLevel(level)
     for name, previous in watched.items():
@@ -108,3 +116,55 @@ def test_configure_logging_writes_json_and_quiets_http_clients() -> None:
     assert logging.getLogger().level == logging.INFO
     for name in ("httpx", "httpx2", "httpcore"):
         assert logging.getLogger(name).level == logging.WARNING
+
+
+def test_unformattable_record_is_reported_without_its_message_or_arguments(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stream: io.StringIO = io.StringIO()
+    configure_logging(service="sourcehaven-worker", environment="test", stream=stream)
+    logging.getLogger("sourcehaven.worker").info("SECRET-FORMAT-TEXT %d", "SECRET-ARGUMENT-TEXT")
+    stderr: str = capsys.readouterr().err
+    written: str = stream.getvalue() + stderr
+    assert "SECRET-FORMAT-TEXT" not in written and "SECRET-ARGUMENT-TEXT" not in written
+    assert stderr == ""
+    line: dict[str, object] = json.loads(stream.getvalue())
+    assert line["message"] == "log record could not be formatted" and line["level"] == "ERROR"
+    assert line["error_type"] == "TypeError" and line["logger"] == "sourcehaven.worker"
+    assert line["service"] == "sourcehaven-worker" and line["environment"] == "test"
+
+
+def test_uncaught_exception_is_logged_without_its_message(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stream: io.StringIO = io.StringIO()
+    configure_logging(service="sourcehaven-api", environment="test", stream=stream)
+    try:
+        raise ValueError("SECRET-CRASH-TEXT")
+    except ValueError as error:
+        sys.excepthook(ValueError, error, error.__traceback__)
+    assert "SECRET-CRASH-TEXT" not in stream.getvalue() + capsys.readouterr().err
+    line: dict[str, object] = json.loads(stream.getvalue())
+    assert line["message"] == "uncaught exception" and line["level"] == "ERROR"
+    assert line["error_type"] == "ValueError"
+    stack: object = line["stack"]
+    assert isinstance(stack, str) and "test_uncaught_exception_is_logged" in stack
+
+
+def _crash_thread() -> None:
+    raise RuntimeError("SECRET-THREAD-TEXT")
+
+
+def test_uncaught_thread_exception_is_logged_without_its_message(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stream: io.StringIO = io.StringIO()
+    configure_logging(service="sourcehaven-worker", environment="test", stream=stream)
+    thread: threading.Thread = threading.Thread(target=_crash_thread)
+    thread.start()
+    thread.join()
+    assert "SECRET-THREAD-TEXT" not in stream.getvalue() + capsys.readouterr().err
+    line: dict[str, object] = json.loads(stream.getvalue())
+    assert line["message"] == "uncaught exception" and line["error_type"] == "RuntimeError"
+    stack: object = line["stack"]
+    assert isinstance(stack, str) and "_crash_thread" in stack

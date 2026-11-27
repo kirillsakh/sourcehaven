@@ -45,7 +45,7 @@ class Telemetry:
             self.tracer_provider.force_flush(timeout_millis)
             self.tracer_provider.shutdown()
         if isinstance(self.meter_provider, SdkMeterProvider):
-            self.meter_provider.force_flush(timeout_millis)
+            # Shutdown already collects and exports once more; a flush first would export twice.
             self.meter_provider.shutdown(timeout_millis)
 
 

@@ -120,7 +120,7 @@ def test_shutdown_is_bounded_when_the_collector_is_unreachable(
         pass
     started: float = time.monotonic()
     telemetry.shutdown()
-    assert time.monotonic() - started < 4 * SHUTDOWN_TIMEOUT_SECONDS
+    assert time.monotonic() - started < 3 * SHUTDOWN_TIMEOUT_SECONDS
 
 
 def test_semconv_opt_in_is_set_before_instrumentation() -> None:
