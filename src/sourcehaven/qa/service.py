@@ -1,7 +1,16 @@
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Sequence
-from contextlib import asynccontextmanager
+import time
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Coroutine,
+    Iterator,
+    Sequence,
+)
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import Token
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final, Literal
@@ -10,6 +19,10 @@ from uuid import UUID, uuid7
 import anyio
 from langchain_core.messages import AIMessageChunk, BaseMessage
 from langchain_core.messages.ai import UsageMetadata
+from opentelemetry import context as otel_context
+from opentelemetry import trace
+from opentelemetry.context import Context
+from opentelemetry.trace import Span, Status, StatusCode, Tracer
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,6 +63,18 @@ from sourcehaven.storage.repositories.conversations import (
     find_turn_by_request,
     finish_turn,
 )
+from sourcehaven.telemetry.context import iterate_in_context
+from sourcehaven.telemetry.genai import (
+    GEN_AI_OPERATION_NAME,
+    GEN_AI_PROVIDER_NAME,
+    GEN_AI_REQUEST_MODEL,
+    GEN_AI_RESPONSE_FINISH_REASONS,
+    GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK,
+    GEN_AI_USAGE_INPUT_TOKENS,
+    GEN_AI_USAGE_OUTPUT_TOKENS,
+)
+from sourcehaven.telemetry.instruments import Instruments
+from sourcehaven.telemetry.setup import Telemetry
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -60,6 +85,11 @@ LENGTH_LIMIT_MESSAGE: Final[str] = (
 )
 # A conflicting insert whose competing turn has ended by the re-check is tried once more.
 TURN_INSERT_ATTEMPTS: Final[int] = 2
+# The model label and `gen_ai.request.model` of the offline fake provider, which has no model name.
+FAKE_MODEL: Final[str] = "fake"
+
+type AnswerOutcome = Literal["complete", "no_evidence", "failed", "interrupted"]
+type QuoteOutcome = Literal["selected", "fallback", "timeout"]
 
 # Strong references to interruption writes: a task the event loop only references weakly could
 # be garbage-collected before it finishes.
@@ -96,8 +126,173 @@ class TurnConflictError(Exception):
 class _StartedTurn:
     turn_id: UUID
     owner: OwnerScope
+    conversation_id: UUID
     question: str
     document_ids: list[UUID]
+
+
+def _mark_error(span: Span, error: Exception) -> None:
+    # Only the class name: an exception message can quote a document or a question.
+    span.set_attribute("error.type", type(error).__name__)
+    span.set_status(Status(StatusCode.ERROR))
+
+
+def _describe_retrieval(
+    span: Span, candidates: Sequence[Evidence], selected: Sequence[Evidence]
+) -> None:
+    span.set_attribute("sourcehaven.retrieval.candidates", len(candidates))
+    span.set_attribute("sourcehaven.retrieval.selected", len(selected))
+    if candidates:
+        top: float = max(candidate.similarity for candidate in candidates)
+        span.set_attribute("sourcehaven.retrieval.top_similarity", top)
+
+
+class _Generation:
+    """The `qa.generate` span of one model call, and what is measured while the answer streams."""
+
+    def __init__(
+        self, span: Span, instruments: Instruments, *, model: str, answer_started: float
+    ) -> None:
+        self._span: Span = span
+        self._instruments: Instruments = instruments
+        self._model: str = model
+        self._answer_started: float = answer_started
+        self._started: float = time.monotonic()
+        self._first_piece_seen: bool = False
+        self.context: Context = trace.set_span_in_context(span)
+
+    def piece_streamed(self) -> None:
+        """Note a non-empty piece of the answer; only the first one is measured."""
+        if self._first_piece_seen:
+            return
+        self._first_piece_seen = True
+        now: float = time.monotonic()
+        self._span.set_attribute(GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, now - self._started)
+        self._instruments.answer_time_to_first_token.record(
+            now - self._answer_started, {"model": self._model}
+        )
+
+    def completed(self, usage: UsageMetadata | None, finish_reason: str | None) -> None:
+        if finish_reason is not None:
+            self._span.set_attribute(GEN_AI_RESPONSE_FINISH_REASONS, [finish_reason])
+        if usage is None:
+            return
+        self._span.set_attribute(GEN_AI_USAGE_INPUT_TOKENS, usage["input_tokens"])
+        self._span.set_attribute(GEN_AI_USAGE_OUTPUT_TOKENS, usage["output_tokens"])
+        self._instruments.llm_tokens.add(
+            usage["input_tokens"], {"model": self._model, "direction": "input"}
+        )
+        self._instruments.llm_tokens.add(
+            usage["output_tokens"], {"model": self._model, "direction": "output"}
+        )
+
+
+class _AnswerTelemetry:
+    """The `qa.answer` span of one turn, its children, and the answer metrics.
+
+    Creating it starts the span and counts an active stream. The span is never made current, so
+    it cannot stay attached across a `yield` of the answer stream: children name it as their
+    parent through `context`, and `child` spans must not enclose a `yield` either. Call `finish`
+    exactly once, when the stream ends for any reason.
+    """
+
+    def __init__(
+        self, telemetry: Telemetry, turn: _StartedTurn, *, provider: str, model: str
+    ) -> None:
+        self._tracer: Tracer = telemetry.tracer
+        self._instruments: Instruments = telemetry.instruments
+        self._provider: str = provider
+        self._model: str = model
+        self._started: float = time.monotonic()
+        self._outcome: AnswerOutcome | None = None
+        self._error_code: str | None = None
+        self._span: Span = self._tracer.start_span(
+            "qa.answer",
+            attributes={
+                "sourcehaven.turn.id": str(turn.turn_id),
+                "sourcehaven.conversation.id": str(turn.conversation_id),
+                "sourcehaven.owner.id": str(turn.owner.owner_id),
+                "sourcehaven.documents.selected": len(turn.document_ids),
+            },
+        )
+        self.context: Context = trace.set_span_in_context(self._span)
+        self._instruments.streams_active.add(1)
+
+    @contextmanager
+    def child(self, name: str) -> Iterator[Span]:
+        with self._tracer.start_as_current_span(
+            name, context=self.context, record_exception=False, set_status_on_exception=False
+        ) as span:
+            try:
+                yield span
+            except Exception as error:
+                _mark_error(span, error)
+                raise
+
+    @contextmanager
+    def retrieval(self) -> Iterator[Span]:
+        """The `qa.retrieve` child; the duration of a retrieval that succeeds is recorded."""
+        started: float = time.monotonic()
+        with self.child("qa.retrieve") as span:
+            yield span
+        self._instruments.retrieval_duration.record(time.monotonic() - started)
+
+    @contextmanager
+    def generation(self) -> Iterator[_Generation]:
+        """The `qa.generate` child, which, unlike other children, may enclose a `yield`.
+
+        It is not made current; iterate the model stream with `iterate_in_context` and the
+        generation's `context`, so the provider's client spans become its children.
+        """
+        span: Span = self._tracer.start_span(
+            "qa.generate",
+            context=self.context,
+            attributes={
+                GEN_AI_OPERATION_NAME: "chat",
+                GEN_AI_PROVIDER_NAME: self._provider,
+                GEN_AI_REQUEST_MODEL: self._model,
+            },
+        )
+        try:
+            yield _Generation(
+                span, self._instruments, model=self._model, answer_started=self._started
+            )
+        except Exception as error:
+            _mark_error(span, error)
+            raise
+        finally:
+            span.end()
+
+    def quotes_selected(self, span: Span, outcome: QuoteOutcome) -> None:
+        span.set_attribute("sourcehaven.quotes.outcome", outcome)
+        self._instruments.quote_selections.add(1, {"outcome": outcome})
+
+    def create_task[T](self, coroutine: Coroutine[object, object, T]) -> asyncio.Task[T]:
+        """Start a task whose spans become children of `qa.answer`."""
+        token: Token[Context] = otel_context.attach(self.context)
+        try:
+            return asyncio.create_task(coroutine)
+        finally:
+            otel_context.detach(token)
+
+    def ended(self, outcome: AnswerOutcome, error_code: str | None = None) -> None:
+        """Record how the turn ended; a stream finished without this was `interrupted`."""
+        self._outcome = outcome
+        self._error_code = error_code
+
+    def finish(self) -> None:
+        outcome: AnswerOutcome = self._outcome or "interrupted"
+        self._span.set_attribute("sourcehaven.answer.outcome", outcome)
+        if self._error_code is not None:
+            self._span.set_attribute("sourcehaven.error.code", self._error_code)
+        if outcome == "failed":
+            self._span.set_status(Status(StatusCode.ERROR))
+        self._span.end()
+        self._instruments.answers.add(1, {"outcome": outcome})
+        self._instruments.answer_duration.record(
+            time.monotonic() - self._started, {"model": self._model, "outcome": outcome}
+        )
+        self._instruments.streams_active.add(-1)
 
 
 class TurnStream:
@@ -245,7 +440,11 @@ class QAService:
             raise TurnConflictError("turn_in_progress", None)
         logger.info("turn %s started in conversation %s", new.id, conversation_id)
         return _StartedTurn(
-            turn_id=new.id, owner=owner, question=request.question, document_ids=document_ids
+            turn_id=new.id,
+            owner=owner,
+            conversation_id=conversation_id,
+            question=request.question,
+            document_ids=document_ids,
         )
 
     @staticmethod
@@ -284,6 +483,12 @@ class QAService:
         return settings.openai_model if settings.generation_provider == "openai" else None
 
     async def _events(self, turn: _StartedTurn) -> AsyncGenerator[TurnEvent]:
+        answer: _AnswerTelemetry = _AnswerTelemetry(
+            self._container.telemetry,
+            turn,
+            provider=self._container.settings.generation_provider,
+            model=self._model_name() or FAKE_MODEL,
+        )
         parts: list[str] = []
         # Passages sent to the model are stored with every ending, so deleting a document can
         # find each turn that used it; only a completed turn's citation flags are validated.
@@ -295,12 +500,15 @@ class QAService:
             yield Progress("retrieving")
             question_vector: list[float]
             evidence: list[Evidence]
-            question_vector, evidence = await self._retrieve(turn)
+            question_vector, evidence = await self._retrieve(turn, answer)
             if not evidence:
                 parts.append(NO_EVIDENCE_ANSWER)
                 yield Delta(NO_EVIDENCE_ANSWER)
-                await self._finish(turn, TurnOutcome("complete", NO_EVIDENCE_ANSWER, self._now()))
+                await self._finish(
+                    turn, TurnOutcome("complete", NO_EVIDENCE_ANSWER, self._now()), answer
+                )
                 ended = True
+                answer.ended("no_evidence")
                 yield SourcesFinal(CitationResult(sources=[], invalid_labels=[]))
                 yield Done(None, None)
                 return
@@ -317,22 +525,28 @@ class QAService:
             supplied = labelled
             # Embedding the passages' sentences for quotes takes about as long as a short answer,
             # so it runs while the answer streams; only a complete answer waits for it.
-            passage_sentences = asyncio.create_task(
+            passage_sentences = answer.create_task(
                 embed_passage_sentences(labelled, self._container.embedder)
             )
             passage_sentences.add_done_callback(_ignore_unawaited_failure)
             try:
-                async with _closing(self._container.chat_model.astream(messages)) as stream:
-                    async for chunk in stream:
-                        if isinstance(chunk, AIMessageChunk) and chunk.usage_metadata:
-                            usage = chunk.usage_metadata
-                        reason: object = chunk.response_metadata.get("finish_reason")
-                        if isinstance(reason, str):
-                            finish_reason = reason
-                        piece: str = str(chunk.text)
-                        if piece:
-                            parts.append(piece)
-                            yield Delta(piece)
+                with answer.generation() as generation:
+                    async with (
+                        _closing(self._container.chat_model.astream(messages)) as model_stream,
+                        _closing(iterate_in_context(generation.context, model_stream)) as stream,
+                    ):
+                        async for chunk in stream:
+                            if isinstance(chunk, AIMessageChunk) and chunk.usage_metadata:
+                                usage = chunk.usage_metadata
+                            reason: object = chunk.response_metadata.get("finish_reason")
+                            if isinstance(reason, str):
+                                finish_reason = reason
+                            piece: str = str(chunk.text)
+                            if piece:
+                                generation.piece_streamed()
+                                parts.append(piece)
+                                yield Delta(piece)
+                    generation.completed(usage, finish_reason)
             except Exception as error:
                 logger.warning("turn %s generation failed: %s", turn.turn_id, type(error).__name__)
                 await self._finish(
@@ -344,8 +558,10 @@ class QAService:
                         error_code="provider_error",
                         sources=_unvalidated(supplied),
                     ),
+                    answer,
                 )
                 ended = True
+                answer.ended("failed", "provider_error")
                 yield Failed("failed", "provider_error", RETRY_MESSAGE, True)
                 return
             text: str = "".join(parts)
@@ -370,15 +586,22 @@ class QAService:
                         output_tokens=output_tokens,
                         sources=_unvalidated(supplied),
                     ),
+                    answer,
                 )
                 ended = True
+                answer.ended(unfinished.status, unfinished.code)
                 logger.warning(
                     "turn %s ended without a complete answer: %s", turn.turn_id, unfinished.code
                 )
                 yield unfinished
                 return
             result: CitationResult = await self._with_selected_quotes(
-                turn, text, validate_citations(text, labelled), passage_sentences, question_vector
+                turn,
+                text,
+                validate_citations(text, labelled),
+                passage_sentences,
+                question_vector,
+                answer,
             )
             await self._finish(
                 turn,
@@ -390,8 +613,10 @@ class QAService:
                     output_tokens=output_tokens,
                     sources=result.sources,
                 ),
+                answer,
             )
             ended = True
+            answer.ended("complete")
             logger.info(
                 "turn %s complete with %d sources and %d invalid citation labels",
                 turn.turn_id,
@@ -413,14 +638,21 @@ class QAService:
                     error_code="internal_error",
                     sources=_unvalidated(supplied),
                 ),
+                answer,
             )
             ended = True
+            answer.ended("failed", "internal_error")
             yield Failed("failed", "internal_error", RETRY_MESSAGE, True)
         finally:
-            if passage_sentences is not None:
-                passage_sentences.cancel()
-            if not ended:
-                await self._store_interrupted(turn, "".join(parts), _unvalidated(supplied))
+            try:
+                if passage_sentences is not None:
+                    passage_sentences.cancel()
+                if not ended:
+                    await self._store_interrupted(
+                        turn, "".join(parts), _unvalidated(supplied), answer
+                    )
+            finally:
+                answer.finish()
 
     async def _with_selected_quotes(
         self,
@@ -429,50 +661,69 @@ class QAService:
         result: CitationResult,
         passage_sentences: Awaitable[dict[str, PassageSentences]],
         question_vector: list[float],
+        answer: _AnswerTelemetry,
     ) -> CitationResult:
-        try:
-            sources: list[Citation] = await select_quotes(
-                text,
-                result.sources,
-                passage_sentences=passage_sentences,
-                question_vector=question_vector,
-                embedder=self._container.embedder,
-                timeout_seconds=QUOTE_SELECTION_TIMEOUT_SECONDS,
-            )
-        except Exception as error:
-            # Quotes are a convenience: the answer completes with passage-start quotes instead.
-            logger.warning(
-                "turn %s kept passage-start quotes: %s", turn.turn_id, type(error).__name__
-            )
-            return result
+        with answer.child("qa.select_quotes") as span:
+            try:
+                sources: list[Citation] = await select_quotes(
+                    text,
+                    result.sources,
+                    passage_sentences=passage_sentences,
+                    question_vector=question_vector,
+                    embedder=self._container.embedder,
+                    timeout_seconds=QUOTE_SELECTION_TIMEOUT_SECONDS,
+                )
+            except Exception as error:
+                # Quotes are a convenience: the answer completes with passage-start quotes.
+                answer.quotes_selected(
+                    span, "timeout" if isinstance(error, TimeoutError) else "fallback"
+                )
+                logger.warning(
+                    "turn %s kept passage-start quotes: %s", turn.turn_id, type(error).__name__
+                )
+                return result
+            answer.quotes_selected(span, "selected")
         return replace(result, sources=sources)
 
-    async def _retrieve(self, turn: _StartedTurn) -> tuple[list[float], list[Evidence]]:
-        query_vector: list[float] = await self._container.embedder.embed_query(turn.question)
-        async with owner_session(self._container.sessions, turn.owner) as session:
-            candidates: list[Evidence] = await search_evidence(
-                session,
-                owner=turn.owner,
-                document_ids=turn.document_ids,
-                query_vector=query_vector,
-                embedding_config_id=self._container.embedding_config_id,
+    async def _retrieve(
+        self, turn: _StartedTurn, answer: _AnswerTelemetry
+    ) -> tuple[list[float], list[Evidence]]:
+        with answer.child("qa.embed_query"):
+            query_vector: list[float] = await self._container.embedder.embed_query(turn.question)
+        with answer.retrieval() as span:
+            async with owner_session(self._container.sessions, turn.owner) as session:
+                candidates: list[Evidence] = await search_evidence(
+                    session,
+                    owner=turn.owner,
+                    document_ids=turn.document_ids,
+                    query_vector=query_vector,
+                    embedding_config_id=self._container.embedding_config_id,
+                )
+            selected: list[Evidence] = select_evidence(
+                candidates, threshold=self._container.settings.evidence_threshold
             )
-        return query_vector, select_evidence(
-            candidates, threshold=self._container.settings.evidence_threshold
-        )
+            _describe_retrieval(span, candidates, selected)
+        return query_vector, selected
 
     def _now(self) -> datetime:
         return self._container.clock()
 
-    async def _finish(self, turn: _StartedTurn, outcome: TurnOutcome) -> bool:
-        async with owner_session(self._container.sessions, turn.owner) as session:
-            return await finish_turn(session, turn.owner, turn.turn_id, outcome)
+    async def _finish(
+        self, turn: _StartedTurn, outcome: TurnOutcome, answer: _AnswerTelemetry
+    ) -> bool:
+        with answer.child("qa.store_turn"):
+            async with owner_session(self._container.sessions, turn.owner) as session:
+                return await finish_turn(session, turn.owner, turn.turn_id, outcome)
 
     async def _store_interrupted(
-        self, turn: _StartedTurn, text: str, sources: Sequence[Citation]
+        self,
+        turn: _StartedTurn,
+        text: str,
+        sources: Sequence[Citation],
+        answer: _AnswerTelemetry,
     ) -> None:
         outcome: TurnOutcome = TurnOutcome("interrupted", text, self._now(), sources=sources)
-        write: asyncio.Task[bool] = asyncio.ensure_future(self._finish(turn, outcome))
+        write: asyncio.Task[bool] = asyncio.ensure_future(self._finish(turn, outcome, answer))
         _pending_writes.add(write)
         write.add_done_callback(_pending_writes.discard)
         try:
