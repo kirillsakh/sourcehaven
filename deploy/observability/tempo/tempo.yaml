@@ -1,0 +1,50 @@
+# Tempo on the monitoring server: one process (-target=all) on local storage. It receives OTLP over
+# HTTP (published, for the app server's Alloy) and gRPC (Compose network only), keeps traces for
+# 7 days, and remote-writes span metrics and the service graph, with exemplars, to Prometheus.
+
+server:
+  http_listen_port: 3200
+  grpc_listen_port: 9095
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: 0.0.0.0:4318
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+backend_worker:
+  compaction:
+    block_retention: 168h
+
+metrics_generator:
+  processor:
+    span_metrics:
+      dimensions:
+        - service_name
+        - operation
+        - status_code
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write:
+      - url: http://prometheus:9090/api/v1/write
+        send_exemplars: true
+
+overrides:
+  defaults:
+    metrics_generator:
+      processors: [service-graphs, span-metrics]
+
+# No anonymous usage reports to Grafana Labs.
+usage_report:
+  reporting_enabled: false

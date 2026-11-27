@@ -1,0 +1,122 @@
+# The monitoring server (M7): Prometheus, Loki, Tempo and Grafana, plus Alloy for the blackbox probe
+# of the public site, host metrics, self-monitoring and this stack's own logs. The app server's
+# Alloy pushes to the published Prometheus, Loki and Tempo (OTLP) ports. Start it with
+#   docker compose -f deploy/observability/compose.monitoring.yaml \
+#     --env-file deploy/observability/monitoring.env up -d
+#
+# Every published port binds to MONITORING_BIND_ADDRESS only: in production the server's Tailscale
+# IP, never 0.0.0.0. Docker's published ports bypass host firewall rules such as ufw, so 0.0.0.0
+# would expose Grafana and unauthenticated Prometheus, Loki and Tempo endpoints to the internet.
+#
+# Retention: metrics 30 days (prometheus.yml), logs 14 days (loki.yaml), traces 7 days (tempo.yaml).
+# Memory limits (2688m in all): `docker stats` measured prometheus 111 MiB, loki 77 MiB,
+# tempo 120 MiB, grafana 383 MiB and alloy 95 MiB after a local run of about ten minutes
+# (2026-11-27). The limits leave room for queries, compaction and two hours of Prometheus head
+# growth; re-measure them in M7.
+
+name: sourcehaven-monitoring
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-remote-write-receiver
+      - --web.enable-otlp-receiver
+      - --enable-feature=exemplar-storage
+    ports:
+      - "${MONITORING_BIND_ADDRESS:?set MONITORING_BIND_ADDRESS to the Tailscale IP}:9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    mem_limit: 768m
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.7.10
+    command:
+      - -config.file=/etc/loki/sourcehaven/loki.yaml
+    ports:
+      - "${MONITORING_BIND_ADDRESS:?set MONITORING_BIND_ADDRESS to the Tailscale IP}:3100:3100"
+    volumes:
+      - ./loki/loki.yaml:/etc/loki/sourcehaven/loki.yaml:ro
+      - loki-data:/loki
+    mem_limit: 384m
+    restart: unless-stopped
+
+  tempo:
+    image: grafana/tempo:3.1.1
+    command:
+      - -config.file=/etc/tempo/tempo.yaml
+      - -target=all
+    # Only OTLP over HTTP is published; gRPC (4317) stays on the Compose network.
+    ports:
+      - "${MONITORING_BIND_ADDRESS:?set MONITORING_BIND_ADDRESS to the Tailscale IP}:4318:4318"
+    volumes:
+      - ./tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    mem_limit: 512m
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.3.1
+    environment:
+      # Read by the shared datasources.yaml.
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+      TEMPO_URL: http://tempo:3200
+      # Applied when Grafana first creates its database; change it in Grafana afterwards.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # No usage reports or update checks to grafana.com.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    # GRAFANA_HOST_PORT only moves Grafana off a port that is taken on a development machine.
+    ports:
+      - "${MONITORING_BIND_ADDRESS:?set MONITORING_BIND_ADDRESS to the Tailscale IP}:${GRAFANA_HOST_PORT:-3000}:3000"
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/provisioning/alerting:/etc/grafana/provisioning/alerting:ro
+      - ./grafana/dashboards:/etc/sourcehaven/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    mem_limit: 768m
+    restart: unless-stopped
+
+  alloy:
+    image: grafana/alloy:v1.21.3
+    command:
+      - run
+      - --storage.path=/var/lib/alloy/data
+      # No anonymous usage reports to Grafana Labs.
+      - --disable-reporting
+      # Not /etc/alloy: `run <dir>` loads every *.alloy file there, including the image's default
+      # config.alloy.
+      - /etc/alloy/sourcehaven
+    environment:
+      # The public URL, ending with a slash; probe.alloy appends api/health/ready.
+      PROBE_URL: ${SOURCEHAVEN_PUBLIC_URL:?set SOURCEHAVEN_PUBLIC_URL to the public site URL}
+      DEPLOYMENT_ENVIRONMENT: production
+    volumes:
+      - ./alloy/monitoring/monitoring.alloy:/etc/alloy/sourcehaven/monitoring.alloy:ro
+      - ./alloy/probe/probe.alloy:/etc/alloy/sourcehaven/probe.alloy:ro
+      # Docker log collection; a known privilege, and Alloy publishes no ports.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # The host's view for the unix exporter. The root mount has no rslave propagation, which
+      # Docker Desktop refuses, so filesystems mounted after Alloy starts appear after a restart.
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro
+      - alloy-data:/var/lib/alloy/data
+    mem_limit: 256m
+    restart: unless-stopped
+
+volumes:
+  prometheus-data:
+  loki-data:
+  tempo-data:
+  grafana-data:
+  alloy-data:

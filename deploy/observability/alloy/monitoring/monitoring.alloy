@@ -1,0 +1,105 @@
+// The monitoring server's Alloy, loaded together with the shared probe.alloy, which forwards to
+// prometheus.remote_write.default. It sends the host's and its own metrics to Prometheus and the
+// monitoring stack's container logs to Loki. It does not load export.alloy.
+//
+// Environment: DEPLOYMENT_ENVIRONMENT (the `environment` log label) and PROBE_URL (probe.alloy).
+// The host's /proc, /sys and / are mounted at /host/proc, /host/sys and /host/root.
+
+// JSON, so Alloy's own log lines carry a parseable level like the other components'.
+logging {
+	format = "json"
+}
+
+prometheus.remote_write "default" {
+	endpoint {
+		url = "http://prometheus:9090/api/v1/write"
+	}
+
+	external_labels = {
+		host = "monitoring",
+	}
+}
+
+prometheus.exporter.unix "host" {
+	procfs_path = "/host/proc"
+	sysfs_path  = "/host/sys"
+	rootfs_path = "/host/root"
+}
+
+prometheus.scrape "host" {
+	targets         = prometheus.exporter.unix.host.targets
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.default.receiver]
+}
+
+prometheus.exporter.self "alloy" { }
+
+// Exporter targets carry their own job label (integrations/self), which job_name does not replace.
+discovery.relabel "alloy" {
+	targets = prometheus.exporter.self.alloy.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "alloy"
+	}
+}
+
+prometheus.scrape "alloy" {
+	targets         = discovery.relabel.alloy.output
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.default.receiver]
+}
+
+// Logs of this stack's containers only, found by the Compose project name that
+// compose.monitoring.yaml sets.
+discovery.docker "containers" {
+	host = "unix:///var/run/docker.sock"
+
+	filter {
+		name   = "label"
+		values = ["com.docker.compose.project=sourcehaven-monitoring"]
+	}
+}
+
+discovery.relabel "shipped_logs" {
+	targets = discovery.docker.containers.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		target_label  = "service"
+	}
+}
+
+loki.source.docker "containers" {
+	host       = "unix:///var/run/docker.sock"
+	targets    = discovery.relabel.shipped_logs.output
+	forward_to = [loki.process.logs.receiver]
+}
+
+// Labels are exactly service, level and environment. The components log in logfmt (Prometheus,
+// Loki, Tempo, Grafana) or JSON (Alloy), so the level is read with a pattern that fits both.
+loki.process "logs" {
+	stage.regex {
+		expression = `\blevel"?[=:]\s*"?(?P<level>[A-Za-z]+)`
+	}
+
+	stage.labels {
+		values = {
+			level = "",
+		}
+	}
+
+	stage.static_labels {
+		values = {
+			environment = sys.env("DEPLOYMENT_ENVIRONMENT"),
+		}
+	}
+
+	forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+	endpoint {
+		url = "http://loki:3100/loki/api/v1/push"
+	}
+}

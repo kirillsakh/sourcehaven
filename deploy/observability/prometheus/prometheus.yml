@@ -1,0 +1,75 @@
+# Prometheus on the monitoring server. It receives the app server's metrics by remote write and
+# OTLP, Tempo's span metrics by remote write, and scrapes the monitoring stack's own components.
+# Started with --web.enable-remote-write-receiver, --web.enable-otlp-receiver and
+# --enable-feature=exemplar-storage (compose.monitoring.yaml).
+
+global:
+  scrape_interval: 15s
+
+storage:
+  tsdb:
+    retention:
+      time: 30d
+    # Alloy retries and replays buffered data after an outage, so samples can arrive late or out of
+    # order. Copied from otel-lgtm 0.41.0, like the otlp block below.
+    out_of_order_time_window: 10m
+
+# Copied from otel-lgtm 0.41.0's prometheus.yaml, so OTLP metrics get the same job and labels as in
+# the local stack and the shared dashboards and alert rules work unchanged.
+otlp:
+  keep_identifying_resource_attributes: true
+  promote_resource_attributes:
+    - service.instance.id
+    - service.name
+    - service.namespace
+    - service.version
+    - cloud.availability_zone
+    - cloud.region
+    - container.name
+    - deployment.environment
+    - deployment.environment.name
+    - k8s.cluster.name
+    - k8s.container.name
+    - k8s.cronjob.name
+    - k8s.daemonset.name
+    - k8s.deployment.name
+    - k8s.job.name
+    - k8s.namespace.name
+    - k8s.node.name
+    - k8s.pod.name
+    - k8s.replicaset.name
+    - k8s.statefulset.name
+    - host.name
+    - postgresql.database.name
+    - postgresql.schema.name
+    - postgresql.table.name
+    - postgresql.index.name
+    - database
+    - kafka.cluster.alias
+
+# The `host` label matches the external label of the monitoring server's Alloy, so the dashboards'
+# host selectors group these targets with its host metrics.
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: [localhost:9090]
+        labels:
+          host: monitoring
+
+  - job_name: loki
+    static_configs:
+      - targets: [loki:3100]
+        labels:
+          host: monitoring
+
+  - job_name: tempo
+    static_configs:
+      - targets: [tempo:3200]
+        labels:
+          host: monitoring
+
+  - job_name: grafana
+    static_configs:
+      - targets: [grafana:3000]
+        labels:
+          host: monitoring

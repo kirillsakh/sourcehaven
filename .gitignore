@@ -22,6 +22,7 @@ htmlcov/
 .env
 .env.*
 !.env.example
+/deploy/observability/monitoring.env
 
 # Runtime data: uploads, indexes, databases, model caches
 /data/

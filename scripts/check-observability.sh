@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # Offline configuration check of the observability stack. It needs Docker but no network services,
-# credentials or running containers: it validates the Alloy configuration with the pinned Alloy
-# image, renders the local Compose overlay with the placeholder values of .env.example, and starts a
-# throwaway Grafana with the shared provisioning to prove it loads every data source, dashboard and
-# alert rule.
+# credentials or running containers: it validates the Alloy configurations with the pinned Alloy
+# image, the production Prometheus, Loki and Tempo configurations with their own pinned images,
+# renders the local overlay and the monitoring server's Compose file with placeholder values, and
+# starts a throwaway Grafana with the shared provisioning to prove it loads every data source,
+# dashboard and alert rule.
 set -euo pipefail
 
 # Keep in step with compose.observability.yaml.
 ALLOY_IMAGE="grafana/alloy:v1.21.3"
 OTEL_LGTM_IMAGE="grafana/otel-lgtm:0.41.0"
-# Keep in step with the production Grafana (compose.monitoring.yaml).
+# Keep in step with the monitoring server (deploy/observability/compose.monitoring.yaml).
 GRAFANA_IMAGE="grafana/grafana:13.3.1"
+PROMETHEUS_IMAGE="prom/prometheus:v3.16.0"
+LOKI_IMAGE="grafana/loki:3.7.10"
+TEMPO_IMAGE="grafana/tempo:3.1.1"
 GRAFANA_STARTUP_SECONDS=180
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,7 +23,13 @@ cd "$REPO_ROOT"
 COLLECT_ALLOY="deploy/observability/alloy/app-server/collect.alloy"
 EXPORT_ALLOY="deploy/observability/alloy/app-server/export.alloy"
 PROBE_ALLOY="deploy/observability/alloy/probe/probe.alloy"
+MONITORING_ALLOY="deploy/observability/alloy/monitoring/monitoring.alloy"
 COMPOSE_FILES=(compose.yaml compose.dev.yaml compose.observability.yaml)
+MONITORING_COMPOSE="deploy/observability/compose.monitoring.yaml"
+MONITORING_ENV_EXAMPLE="deploy/observability/monitoring.env.example"
+PROMETHEUS_CONFIG="deploy/observability/prometheus/prometheus.yml"
+LOKI_CONFIG="deploy/observability/loki/loki.yaml"
+TEMPO_CONFIG="deploy/observability/tempo/tempo.yaml"
 GRAFANA_PROVISIONING="deploy/observability/grafana/provisioning"
 GRAFANA_DASHBOARDS="deploy/observability/grafana/dashboards"
 DATASOURCE_UIDS=(prometheus loki tempo)
@@ -54,6 +64,12 @@ REQUIRED_FILES=(
     "$GRAFANA_PROVISIONING/alerting/rules.yaml"
     "${DASHBOARD_FILES[@]}"
     "${COMPOSE_FILES[@]}"
+    "$PROMETHEUS_CONFIG"
+    "$LOKI_CONFIG"
+    "$TEMPO_CONFIG"
+    "$MONITORING_ALLOY"
+    "$MONITORING_COMPOSE"
+    "$MONITORING_ENV_EXAMPLE"
 )
 
 WORK_DIR="$(mktemp -d)"
@@ -77,6 +93,10 @@ for image in "$ALLOY_IMAGE" "$OTEL_LGTM_IMAGE"; do
     grep -qF "image: $image" "${COMPOSE_FILES[@]}" ||
         fail "no service in ${COMPOSE_FILES[*]} uses $image"
 done
+for image in "$PROMETHEUS_IMAGE" "$LOKI_IMAGE" "$TEMPO_IMAGE" "$GRAFANA_IMAGE" "$ALLOY_IMAGE"; do
+    grep -qF "image: $image" "$MONITORING_COMPOSE" ||
+        fail "no service in $MONITORING_COMPOSE uses $image"
+done
 
 # `alloy run <dir>` loads every *.alloy file of a directory as one configuration, so the app-server
 # set is validated together. The export targets are dummies: only their syntax is checked here.
@@ -96,6 +116,33 @@ docker run --rm \
     "$ALLOY_IMAGE" validate /etc/alloy ||
     fail "alloy validate rejected the app-server configuration"
 
+# The monitoring server's Alloy runs its own file with the shared probe.
+ALLOY_MONITORING_DIR="$WORK_DIR/alloy-monitoring"
+mkdir -p "$ALLOY_MONITORING_DIR"
+cp "$MONITORING_ALLOY" "$PROBE_ALLOY" "$ALLOY_MONITORING_DIR/"
+docker run --rm \
+    -v "$ALLOY_MONITORING_DIR:/etc/alloy:ro" \
+    -e DEPLOYMENT_ENVIRONMENT=check \
+    -e PROBE_URL=https://sourcehaven.invalid/ \
+    "$ALLOY_IMAGE" validate /etc/alloy ||
+    fail "alloy validate rejected the monitoring server configuration"
+
+docker run --rm --entrypoint promtool \
+    -v "$REPO_ROOT/$PROMETHEUS_CONFIG:/etc/prometheus/prometheus.yml:ro" \
+    "$PROMETHEUS_IMAGE" check config /etc/prometheus/prometheus.yml >/dev/null ||
+    fail "promtool rejected $PROMETHEUS_CONFIG"
+
+docker run --rm \
+    -v "$REPO_ROOT/$LOKI_CONFIG:/etc/loki/sourcehaven/loki.yaml:ro" \
+    "$LOKI_IMAGE" -config.file=/etc/loki/sourcehaven/loki.yaml -verify-config ||
+    fail "loki rejected $LOKI_CONFIG"
+
+# Tempo 3.1's -config.verify is not a boolean switch: it needs an explicit value.
+docker run --rm \
+    -v "$REPO_ROOT/$TEMPO_CONFIG:/etc/tempo/tempo.yaml:ro" \
+    "$TEMPO_IMAGE" -config.file=/etc/tempo/tempo.yaml -config.verify=true ||
+    fail "tempo rejected $TEMPO_CONFIG"
+
 # .env.example holds a placeholder for every variable the Compose files require, and replaces any
 # local .env so the check renders the same configuration everywhere.
 compose_files_args=()
@@ -104,6 +151,8 @@ for file in "${COMPOSE_FILES[@]}"; do
 done
 docker compose --env-file .env.example "${compose_files_args[@]}" config -q ||
     fail "docker compose config rejected ${COMPOSE_FILES[*]}"
+docker compose -f "$MONITORING_COMPOSE" --env-file "$MONITORING_ENV_EXAMPLE" config -q ||
+    fail "docker compose config rejected $MONITORING_COMPOSE"
 
 for dashboard in "${DASHBOARD_FILES[@]}"; do
     python3 -I -m json.tool "$dashboard" >/dev/null || fail "$dashboard is not valid JSON"
