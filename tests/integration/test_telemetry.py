@@ -6,7 +6,6 @@ import httpx
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan
 
-from sourcehaven.composition import stop_observability
 from sourcehaven.config import Settings
 from sourcehaven.telemetry.logs import REQUEST_LOG_FIELDS
 from sourcehaven.telemetry.setup import Telemetry, build_telemetry
@@ -107,10 +106,11 @@ async def test_disabled_telemetry_sends_no_request_id(api_client: ApiClient) -> 
     if os.environ.get(TEST_TELEMETRY_VARIABLE) == "on":
         pytest.skip("this test is about the telemetry-off path")
 
-    response: httpx.Response = await api_client.get("/api/health/ready")
+    response: httpx.Response = await api_client.get("/api/no-such-route")
 
-    assert response.status_code == 200
+    assert response.status_code == 404
     assert "x-request-id" not in response.headers
+    assert not getattr(api_client.app, "_is_instrumented_by_opentelemetry", False)
 
 
 async def test_unreachable_collector_does_not_delay_the_answer(
@@ -127,7 +127,7 @@ async def test_unreachable_collector_does_not_delay_the_answer(
         events: list[SseEvent] = await visitor.ask("When was the bridge completed?", [document])
         elapsed: float = time.perf_counter() - started
     finally:
-        stop_observability(telemetry)
+        telemetry.shutdown()
 
     assert events[-1].name == "done"
     assert elapsed < ANSWER_DEADLINE_SECONDS
