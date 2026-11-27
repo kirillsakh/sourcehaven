@@ -1,0 +1,15 @@
+# The dashboards are mounted at /etc/sourcehaven/dashboards in both environments. The repository is
+# their source of truth: edit in the UI to explore, then export the JSON back here.
+apiVersion: 1
+
+providers:
+  - name: sourcehaven
+    orgId: 1
+    folder: Sourcehaven
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/sourcehaven/dashboards
+      foldersFromFilesStructure: false

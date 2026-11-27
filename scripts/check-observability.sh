@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Offline configuration check of the observability stack. It needs Docker but no network services,
 # credentials or running containers: it validates the Alloy configuration with the pinned Alloy
-# image and renders the local Compose overlay with the placeholder values of .env.example.
+# image, renders the local Compose overlay with the placeholder values of .env.example, and starts a
+# throwaway Grafana with the shared provisioning to prove it loads every data source, dashboard and
+# alert rule.
 set -euo pipefail
 
 # Keep in step with compose.observability.yaml.
 ALLOY_IMAGE="grafana/alloy:v1.21.3"
 OTEL_LGTM_IMAGE="grafana/otel-lgtm:0.41.0"
+# Keep in step with the production Grafana (compose.monitoring.yaml).
+GRAFANA_IMAGE="grafana/grafana:13.3.1"
+GRAFANA_STARTUP_SECONDS=180
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -15,16 +20,49 @@ COLLECT_ALLOY="deploy/observability/alloy/app-server/collect.alloy"
 EXPORT_ALLOY="deploy/observability/alloy/app-server/export.alloy"
 PROBE_ALLOY="deploy/observability/alloy/probe/probe.alloy"
 COMPOSE_FILES=(compose.yaml compose.dev.yaml compose.observability.yaml)
+GRAFANA_PROVISIONING="deploy/observability/grafana/provisioning"
+GRAFANA_DASHBOARDS="deploy/observability/grafana/dashboards"
+DATASOURCE_UIDS=(prometheus loki tempo)
+DASHBOARD_UIDS=(sh-overview sh-answers sh-ingestion sh-infrastructure sh-monitoring)
+DASHBOARD_FILES=(
+    "$GRAFANA_DASHBOARDS/overview.json"
+    "$GRAFANA_DASHBOARDS/answers.json"
+    "$GRAFANA_DASHBOARDS/ingestion.json"
+    "$GRAFANA_DASHBOARDS/infrastructure.json"
+    "$GRAFANA_DASHBOARDS/monitoring.json"
+)
+ALERT_RULE_TITLES=(
+    "Site down"
+    "No telemetry from the app server"
+    "API errors"
+    "Slow answers"
+    "Ingestion stuck"
+    "TEI not ready"
+    "Disk"
+    "Container OOM"
+    "Host memory"
+    "Certificate"
+    "Watchdog"
+)
 REQUIRED_FILES=(
     "$COLLECT_ALLOY"
     "$EXPORT_ALLOY"
     "$PROBE_ALLOY"
     "deploy/observability/app-telemetry.env"
+    "$GRAFANA_PROVISIONING/datasources/datasources.yaml"
+    "$GRAFANA_PROVISIONING/dashboards/sourcehaven.yaml"
+    "$GRAFANA_PROVISIONING/alerting/rules.yaml"
+    "${DASHBOARD_FILES[@]}"
     "${COMPOSE_FILES[@]}"
 )
 
 WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "$WORK_DIR"' EXIT
+GRAFANA_CONTAINER="sourcehaven-grafana-check-$$"
+cleanup() {
+    docker rm -f "$GRAFANA_CONTAINER" >/dev/null 2>&1 || true
+    rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
 
 fail() {
     echo "observability config check failed: $*" >&2
@@ -66,5 +104,74 @@ for file in "${COMPOSE_FILES[@]}"; do
 done
 docker compose --env-file .env.example "${compose_files_args[@]}" config -q ||
     fail "docker compose config rejected ${COMPOSE_FILES[*]}"
+
+for dashboard in "${DASHBOARD_FILES[@]}"; do
+    python3 -I -m json.tool "$dashboard" >/dev/null || fail "$dashboard is not valid JSON"
+done
+
+# Grafana stops on a broken data source or alert rule file but only logs an invalid dashboard, so
+# every expected UID and rule title is asserted through the API. The data-source URLs point at
+# hosts that do not resolve: provisioning must not depend on reaching them.
+docker run -d --name "$GRAFANA_CONTAINER" \
+    -p 127.0.0.1::3000 \
+    -v "$REPO_ROOT/$GRAFANA_PROVISIONING/datasources:/etc/grafana/provisioning/datasources:ro" \
+    -v "$REPO_ROOT/$GRAFANA_PROVISIONING/dashboards:/etc/grafana/provisioning/dashboards:ro" \
+    -v "$REPO_ROOT/$GRAFANA_PROVISIONING/alerting:/etc/grafana/provisioning/alerting:ro" \
+    -v "$REPO_ROOT/$GRAFANA_DASHBOARDS:/etc/sourcehaven/dashboards:ro" \
+    -e PROMETHEUS_URL=http://prometheus.invalid:9090 \
+    -e LOKI_URL=http://loki.invalid:3100 \
+    -e TEMPO_URL=http://tempo.invalid:3200 \
+    -e GF_ANALYTICS_REPORTING_ENABLED=false \
+    -e GF_ANALYTICS_CHECK_FOR_UPDATES=false \
+    -e GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false \
+    "$GRAFANA_IMAGE" >/dev/null ||
+    fail "could not start $GRAFANA_IMAGE"
+grafana_port="$(docker port "$GRAFANA_CONTAINER" 3000/tcp | head -n 1)"
+GRAFANA_URL="http://127.0.0.1:${grafana_port##*:}"
+
+grafana_ready=false
+for _ in $(seq "$GRAFANA_STARTUP_SECONDS"); do
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$GRAFANA_CONTAINER")" != "true" ]]; then
+        break
+    fi
+    if curl -fsS "$GRAFANA_URL/api/health" >/dev/null 2>&1; then
+        grafana_ready=true
+        break
+    fi
+    sleep 1
+done
+if [[ "$grafana_ready" != "true" ]]; then
+    docker logs --tail 40 "$GRAFANA_CONTAINER" >&2 || true
+    fail "Grafana did not become healthy with the shared provisioning"
+fi
+
+grafana_get() {
+    curl -fsS -u admin:admin "$GRAFANA_URL$1"
+}
+
+for uid in "${DATASOURCE_UIDS[@]}"; do
+    grafana_get "/api/datasources/uid/$uid" >/dev/null || fail "no data source with UID $uid"
+done
+
+# Prints each expected value that is missing from the JSON list on stdin, read from field $1.
+missing_values() {
+    python3 -I -c '
+import json
+import sys
+
+field = sys.argv[1]
+present = {item.get(field) for item in json.load(sys.stdin)}
+print("\n".join(value for value in sys.argv[2:] if value not in present))
+' "$@"
+}
+
+missing="$(grafana_get "/api/search?type=dash-db" | missing_values uid "${DASHBOARD_UIDS[@]}")" ||
+    fail "could not list the provisioned dashboards"
+[[ -z "$missing" ]] || fail "dashboards not provisioned: ${missing//$'\n'/, }"
+
+missing="$(
+    grafana_get "/api/v1/provisioning/alert-rules" | missing_values title "${ALERT_RULE_TITLES[@]}"
+)" || fail "could not list the provisioned alert rules"
+[[ -z "$missing" ]] || fail "alert rules not provisioned: ${missing//$'\n'/, }"
 
 echo "observability config check passed"

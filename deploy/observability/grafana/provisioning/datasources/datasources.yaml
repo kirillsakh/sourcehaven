@@ -1,0 +1,52 @@
+# Shared by the local otel-lgtm stack and the production monitoring server. The UIDs are otel-lgtm's
+# own, so the dashboards and alert rules work in both; only the URLs come from the environment.
+# `$$` escapes a literal `$` from Grafana's environment-variable expansion.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus
+    url: $PROMETHEUS_URL
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: tempo
+          urlDisplayLabel: "Trace: $${__value.raw}"
+
+  - name: Loki
+    type: loki
+    uid: loki
+    url: $LOKI_URL
+    editable: false
+    jsonData:
+      # trace_id is a field of the JSON log body, not a label.
+      derivedFields:
+        - name: trace_id
+          matcherType: regex
+          matcherRegex: '"trace_id":\s*"([0-9a-f]{32})"'
+          url: "$${__value.raw}"
+          datasourceUid: tempo
+          urlDisplayLabel: "Trace: $${__value.raw}"
+
+  - name: Tempo
+    type: tempo
+    uid: tempo
+    url: $TEMPO_URL
+    editable: false
+    jsonData:
+      tracesToLogsV2:
+        datasourceUid: loki
+        customQuery: true
+        query: '{service=~"sourcehaven-.+"} |= "$${__trace.traceId}"'
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+      serviceMap:
+        datasourceUid: prometheus
+      nodeGraph:
+        enabled: true
+      search:
+        hide: false

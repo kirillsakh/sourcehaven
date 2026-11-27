@@ -1,0 +1,301 @@
+# Grafana-managed alert rules, shared by both environments. Thresholds are starting values to tune.
+# Each PromQL expression returns a series only while its condition holds, and some of those values
+# are 0 (Site down, TEI not ready), so expression B fires on any returned series whatever its value.
+# An empty result is "no data", which is therefore OK for every rule. Grafana does not expand
+# environment variables in alerting provisioning, so `$A` is written as is.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: sourcehaven
+    folder: Sourcehaven
+    interval: 1m
+    rules:
+      - uid: sh-site-down
+        title: Site down
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'min(probe_success) < 1'
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: is_number($A) || is_nan($A) || is_inf($A)
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: 'A blackbox probe of the public site or its readiness endpoint fails.'
+      - uid: sh-no-telemetry
+        title: No telemetry from the app server
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'absent_over_time(up{host="app-server"}[5m])'
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: is_number($A) || is_nan($A) || is_inf($A)
+        # absent_over_time returns a series only when the samples are missing, so an empty
+        # result means telemetry is arriving.
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: page
+        annotations:
+          summary: 'No samples from the app server''s Alloy for 5 minutes.'
+      - uid: sh-api-errors
+        title: API errors
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'sum(rate(http_server_request_duration_seconds_count{job="sourcehaven-api",http_response_status_code=~"5.."}[5m])) / sum(rate(http_server_request_duration_seconds_count{job="sourcehaven-api"}[5m])) > 0.05'
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: is_number($A) || is_nan($A) || is_inf($A)
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: 'More than 5 % of API responses are 5xx.'
+      - uid: sh-slow-answers
+        title: Slow answers
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'histogram_quantile(0.95, sum by (le) (rate(sourcehaven_answer_time_to_first_token_seconds_bucket[5m]))) > 10'
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: is_number($A) || is_nan($A) || is_inf($A)
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'The p95 time to first token is above 10 s.'
+      - uid: sh-ingestion-stuck
+        title: Ingestion stuck
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'max(sourcehaven_ingestion_queue_oldest_age_seconds) > 900'
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: is_number($A) || is_nan($A) || is_inf($A)
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'The oldest queued or running ingestion job is older than 15 minutes.'
+      - uid: sh-tei-not-ready
+        title: TEI not ready
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'max(up{job="tei"}) < 1'
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: is_number($A) || is_nan($A) || is_inf($A)
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: 'The embeddings service (TEI) cannot be scraped.'
+      - uid: sh-disk
+        title: Disk
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'max(1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes) > 0.85'
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: is_number($A) || is_nan($A) || is_inf($A)
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: 'A filesystem on a server is more than 85 % full.'
+      - uid: sh-container-oom
+        title: Container OOM
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'sum(increase(container_oom_events_total[10m])) > 0'
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: is_number($A) || is_nan($A) || is_inf($A)
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'A container was killed for running out of memory.'
+      - uid: sh-host-memory
+        title: Host memory
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'max(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 0.9'
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: is_number($A) || is_nan($A) || is_inf($A)
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: 'A server''s memory is more than 90 % used.'
+      - uid: sh-certificate
+        title: Certificate
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'min(probe_ssl_earliest_cert_expiry) - time() < 14 * 86400'
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: is_number($A) || is_nan($A) || is_inf($A)
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'The public TLS certificate expires within 14 days.'
+      - uid: sh-watchdog
+        title: Watchdog
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'vector(1)'
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: is_number($A) || is_nan($A) || is_inf($A)
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'Always firing, to prove the alerting pipeline works. M7 routes it to the dead-man''s switch.'

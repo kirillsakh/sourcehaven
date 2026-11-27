@@ -61,10 +61,22 @@ services:
       LOKI_EXTRA_ARGS: -store.retention=72h -compactor.retention-enabled=true -compactor.delete-request-store=filesystem
       # The backend worker deletes trace blocks older than this (Tempo 3.x).
       TEMPO_EXTRA_ARGS: -backend-worker.compaction.block-retention=72h
+      # Read by the shared datasources.yaml, which replaces the image's own data-source file.
+      PROMETHEUS_URL: http://localhost:9090
+      LOKI_URL: http://localhost:3100
+      TEMPO_URL: http://localhost:3200
+      # No usage reports or update checks to grafana.com.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
     ports:
       - "127.0.0.1:3001:3000"
     volumes:
       - otel-lgtm-data:/data
+      - ./deploy/observability/grafana/provisioning/datasources/datasources.yaml:/otel-lgtm/grafana/conf/provisioning/datasources/grafana-datasources.yaml:ro
+      - ./deploy/observability/grafana/provisioning/dashboards/sourcehaven.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/sourcehaven.yaml:ro
+      - ./deploy/observability/grafana/provisioning/alerting/rules.yaml:/otel-lgtm/grafana/conf/provisioning/alerting/sourcehaven-rules.yaml:ro
+      - ./deploy/observability/grafana/dashboards:/etc/sourcehaven/dashboards:ro
     mem_limit: 1600m
     restart: unless-stopped
 
