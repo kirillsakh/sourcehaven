@@ -5,6 +5,9 @@ import time
 import httpx
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.trace import SpanKind, StatusCode
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from sourcehaven.config import Settings
 from sourcehaven.telemetry.logs import REQUEST_LOG_FIELDS
@@ -131,3 +134,82 @@ async def test_unreachable_collector_does_not_delay_the_answer(
 
     assert events[-1].name == "done"
     assert elapsed < ANSWER_DEADLINE_SECONDS
+
+
+async def test_statements_are_traced_inside_the_request_without_parameters(
+    ready_visitor: ReadyVisitorFactory, captured_telemetry: CapturedTelemetry
+) -> None:
+    visitor, (document,) = await ready_visitor(
+        "facts_small_en.pdf", telemetry=captured_telemetry.telemetry
+    )
+    question: str = "When was the bridge completed?"
+    captured_telemetry.spans.clear()
+
+    await visitor.ask(question, [document])
+
+    spans: dict[int, ReadableSpan] = {
+        span.context.span_id: span
+        for span in captured_telemetry.spans.get_finished_spans()
+        if span.context is not None
+    }
+    inserts: list[ReadableSpan] = [
+        span for span in spans.values() if span.name == "INSERT" and _query_text(span)
+    ]
+    turn_insert: ReadableSpan = next(
+        span for span in inserts if "INSERT INTO turns" in _query_text(span)
+    )
+    assert turn_insert.attributes is not None
+    assert turn_insert.attributes["db.system.name"] == "postgresql"
+    assert turn_insert.attributes["db.operation.name"] == "INSERT"
+    assert turn_insert.kind == SpanKind.CLIENT
+    assert (
+        _ancestry(spans, turn_insert)[-1].name == "POST /api/conversations/{conversation_id}/turns"
+    )
+    for span in spans.values():
+        assert question not in str(dict(span.attributes or {}))
+
+
+async def test_a_failing_statement_ends_its_span_with_the_error_type(
+    make_visitor: VisitorFactory, captured_telemetry: CapturedTelemetry
+) -> None:
+    visitor: Visitor = await make_visitor(telemetry=captured_telemetry.telemetry)
+    captured_telemetry.spans.clear()
+
+    with (
+        captured_telemetry.telemetry.tracer.start_as_current_span("request"),
+        pytest.raises(DBAPIError),
+    ):
+        async with visitor.container.engine.connect() as connection:
+            await connection.execute(text("SELECT 1 FROM no_such_table"))
+
+    span: ReadableSpan = captured_telemetry.one("SELECT")
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes is not None
+    assert span.attributes["error.type"] == "UndefinedTable"
+    assert span.attributes["db.query.text"] == "SELECT 1 FROM no_such_table"
+
+
+async def test_statements_outside_a_trace_get_no_span(
+    make_visitor: VisitorFactory, captured_telemetry: CapturedTelemetry
+) -> None:
+    visitor: Visitor = await make_visitor(telemetry=captured_telemetry.telemetry)
+    captured_telemetry.spans.clear()
+
+    async with visitor.container.engine.connect() as connection:
+        await connection.execute(text("SELECT 1"))
+
+    assert not captured_telemetry.spans.get_finished_spans()
+
+
+def _query_text(span: ReadableSpan) -> str:
+    return str((span.attributes or {}).get("db.query.text", ""))
+
+
+def _ancestry(spans: dict[int, ReadableSpan], span: ReadableSpan) -> list[ReadableSpan]:
+    """The span's ancestors from its parent up to the root, as far as they were recorded."""
+    chain: list[ReadableSpan] = []
+    current: ReadableSpan = span
+    while current.parent is not None and current.parent.span_id in spans:
+        current = spans[current.parent.span_id]
+        chain.append(current)
+    return chain

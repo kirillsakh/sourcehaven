@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sourcehaven.config import Settings
 from sourcehaven.embeddings.config import EmbeddingConfig
 from sourcehaven.embeddings.hashing import HashEmbedder, WhitespaceTokenCounter
+from sourcehaven.embeddings.instrumented import InstrumentedEmbedder
 from sourcehaven.embeddings.protocol import Embedder, TokenCounter
 from sourcehaven.embeddings.tei import HfTokenCounter, TeiEmbedder
 from sourcehaven.generation.chat import build_chat_model
@@ -32,6 +33,7 @@ from sourcehaven.storage.db import (
 )
 from sourcehaven.storage.files import FileStore, LocalFileStore
 from sourcehaven.storage.repositories.embedding_configs import ensure_embedding_config
+from sourcehaven.telemetry.database import instrument_engine
 from sourcehaven.telemetry.logs import configure_logging
 from sourcehaven.telemetry.setup import ServiceName, Telemetry, build_telemetry, disabled_telemetry
 
@@ -180,7 +182,11 @@ async def build_container(
                 httpx.AsyncClient(base_url=settings.tei_url)
             )
             embedder = TeiEmbedder(client, EmbeddingConfig.from_settings(settings))
+        resolved_telemetry: Telemetry = telemetry or disabled_telemetry()
+        embedder = InstrumentedEmbedder(embedder, resolved_telemetry.instruments)
         engine: AsyncEngine = create_engine(settings.database_url)
+        if resolved_telemetry.enabled:
+            instrument_engine(engine, resolved_telemetry.tracer)
         stack.push_async_callback(engine.dispose)
         sessions: async_sessionmaker[AsyncSession] = make_sessionmaker(engine)
         async with system_session(sessions) as session:
@@ -199,7 +205,7 @@ async def build_container(
             chat_model=chat_model,
             count_prompt_tokens=count_prompt_tokens,
             embedding_config_id=embedding_config_id,
-            telemetry=telemetry or disabled_telemetry(),
+            telemetry=resolved_telemetry,
         )
 
 
