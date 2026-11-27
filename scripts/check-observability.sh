@@ -32,6 +32,7 @@ LOKI_CONFIG="deploy/observability/loki/loki.yaml"
 TEMPO_CONFIG="deploy/observability/tempo/tempo.yaml"
 GRAFANA_PROVISIONING="deploy/observability/grafana/provisioning"
 GRAFANA_DASHBOARDS="deploy/observability/grafana/dashboards"
+GRAFANA_ENV="deploy/observability/grafana/grafana.env"
 DATASOURCE_UIDS=(prometheus loki tempo)
 DASHBOARD_UIDS=(sh-overview sh-answers sh-ingestion sh-infrastructure sh-monitoring)
 DASHBOARD_FILES=(
@@ -62,6 +63,7 @@ REQUIRED_FILES=(
     "$GRAFANA_PROVISIONING/datasources/datasources.yaml"
     "$GRAFANA_PROVISIONING/dashboards/sourcehaven.yaml"
     "$GRAFANA_PROVISIONING/alerting/rules.yaml"
+    "$GRAFANA_ENV"
     "${DASHBOARD_FILES[@]}"
     "${COMPOSE_FILES[@]}"
     "$PROMETHEUS_CONFIG"
@@ -151,8 +153,23 @@ for file in "${COMPOSE_FILES[@]}"; do
 done
 docker compose --env-file .env.example "${compose_files_args[@]}" config -q ||
     fail "docker compose config rejected ${COMPOSE_FILES[*]}"
-docker compose -f "$MONITORING_COMPOSE" --env-file "$MONITORING_ENV_EXAMPLE" config -q ||
-    fail "docker compose config rejected $MONITORING_COMPOSE"
+# Every published port of the monitoring server must bind to MONITORING_BIND_ADDRESS: a port
+# without a host address would listen on all interfaces.
+monitoring_config="$(
+    docker compose -f "$MONITORING_COMPOSE" --env-file "$MONITORING_ENV_EXAMPLE" \
+        config --format json
+)" || fail "docker compose config rejected $MONITORING_COMPOSE"
+python3 -I -c '
+import json
+import sys
+
+for name, service in json.load(sys.stdin)["services"].items():
+    for port in service.get("ports") or []:
+        if port.get("host_ip", "") in ("", "0.0.0.0", "::"):
+            target = port.get("target")
+            print(f"{name}: port {target} has no bind address")
+            sys.exit(1)
+' <<<"$monitoring_config" >&2 || fail "$MONITORING_COMPOSE publishes a port on every interface"
 
 for dashboard in "${DASHBOARD_FILES[@]}"; do
     python3 -I -m json.tool "$dashboard" >/dev/null || fail "$dashboard is not valid JSON"
@@ -170,9 +187,7 @@ docker run -d --name "$GRAFANA_CONTAINER" \
     -e PROMETHEUS_URL=http://prometheus.invalid:9090 \
     -e LOKI_URL=http://loki.invalid:3100 \
     -e TEMPO_URL=http://tempo.invalid:3200 \
-    -e GF_ANALYTICS_REPORTING_ENABLED=false \
-    -e GF_ANALYTICS_CHECK_FOR_UPDATES=false \
-    -e GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false \
+    --env-file "$GRAFANA_ENV" \
     "$GRAFANA_IMAGE" >/dev/null ||
     fail "could not start $GRAFANA_IMAGE"
 grafana_port="$(docker port "$GRAFANA_CONTAINER" 3000/tcp | head -n 1)"
@@ -201,6 +216,22 @@ grafana_get() {
 for uid in "${DATASOURCE_UIDS[@]}"; do
     grafana_get "/api/datasources/uid/$uid" >/dev/null || fail "no data source with UID $uid"
 done
+
+# The data-source plugins must be exactly the versions pinned in grafana.env.
+pinned_plugins="$(sed -n 's/^GF_PLUGINS_PREINSTALL_SYNC=//p' "$GRAFANA_ENV")"
+grafana_get "/api/plugins?type=datasource" | python3 -I -c '
+import json
+import sys
+
+installed = {plugin["id"]: plugin["info"]["version"] for plugin in json.load(sys.stdin)}
+failed = False
+for pin in sys.argv[1].split(","):
+    plugin_id, version = pin.split("@")
+    if installed.get(plugin_id) != version:
+        failed = True
+        print(f"{plugin_id}: pinned {version}, running {installed.get(plugin_id)}")
+sys.exit(1 if failed else 0)
+' "$pinned_plugins" >&2 || fail "Grafana does not run the pinned data-source plugins"
 
 # Prints each expected value that is missing from the JSON list on stdin, read from field $1.
 missing_values() {
