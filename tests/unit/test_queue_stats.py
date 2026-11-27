@@ -100,3 +100,49 @@ async def test_sampler_stops_with_the_worker(
     await asyncio.sleep(0.05)
     stop.set()
     await asyncio.wait_for(task, timeout=0.5)
+
+
+async def test_gauges_report_nothing_after_the_sampler_stops(
+    monkeypatch: pytest.MonkeyPatch, captured_telemetry: CapturedTelemetry
+) -> None:
+    async def fake_read(container: AppContainer) -> QueueSnapshot:
+        return QueueSnapshot(queued=2, running=1, oldest_age_seconds=9.0)
+
+    async def latest() -> QueueSnapshot | None:
+        return gauges.latest
+
+    monkeypatch.setattr(queue_stats, "read_queue_snapshot", fake_read)
+    gauges: QueueGauges = QueueGauges(captured_telemetry.telemetry.meter)
+    stop: asyncio.Event = asyncio.Event()
+    task: asyncio.Task[None] = asyncio.create_task(
+        sample_queue(_container(), gauges, stop=stop, interval_seconds=60)
+    )
+    await eventually(latest, until=lambda value: value is not None)
+    assert _depths(captured_telemetry) == {"queued": 2, "running": 1}
+    stop.set()
+    await asyncio.wait_for(task, timeout=0.5)
+    assert gauges.latest is None
+    assert captured_telemetry.points(DEPTH) == []
+    assert captured_telemetry.points(OLDEST_AGE) == []
+
+
+async def test_gauges_report_nothing_after_the_sampler_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch, captured_telemetry: CapturedTelemetry
+) -> None:
+    async def fake_read(container: AppContainer) -> QueueSnapshot:
+        return QueueSnapshot(queued=2, running=1, oldest_age_seconds=9.0)
+
+    async def latest() -> QueueSnapshot | None:
+        return gauges.latest
+
+    monkeypatch.setattr(queue_stats, "read_queue_snapshot", fake_read)
+    gauges: QueueGauges = QueueGauges(captured_telemetry.telemetry.meter)
+    task: asyncio.Task[None] = asyncio.create_task(
+        sample_queue(_container(), gauges, stop=asyncio.Event(), interval_seconds=60)
+    )
+    await eventually(latest, until=lambda value: value is not None)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert gauges.latest is None
+    assert captured_telemetry.points(DEPTH) == []

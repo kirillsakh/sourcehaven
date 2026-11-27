@@ -134,7 +134,6 @@ async def test_embedding_outage_counts_as_retry(
         ContainerOverrides(embedder=FailingEmbedder(), clock=clock),
     )
     await visitor.upload("facts_small_en.pdf")
-    clock.advance(timedelta(0))
     assert await run_once(visitor.container) is True
 
     attributes: dict[str, object] = dict(captured_telemetry.one("ingest.job").attributes or {})

@@ -90,12 +90,18 @@ async def sample_queue(
     """Refresh `gauges` every `interval_seconds` until `stop` is set.
 
     A failed read clears the gauges, so that a database outage shows as missing data instead of
-    a stale number, and the loop continues. Only the exception class is logged.
+    a stale number, and the loop continues. Only the exception class is logged. The gauges are
+    cleared when the loop ends, whether through `stop` or cancellation.
     """
-    while not stop.is_set():
-        try:
-            gauges.latest = await read_queue_snapshot(container)
-        except Exception as error:
-            gauges.latest = None
-            logger.warning("reading the ingestion queue raised %s", type(error).__name__)
-        await wait_or_stop(stop, interval_seconds)
+    try:
+        while not stop.is_set():
+            try:
+                gauges.latest = await read_queue_snapshot(container)
+            except Exception as error:
+                gauges.latest = None
+                logger.warning("reading the ingestion queue raised %s", type(error).__name__)
+            await wait_or_stop(stop, interval_seconds)
+    finally:
+        # The final metric flush at shutdown runs after sampling has stopped; it must not export
+        # a snapshot that is no longer being refreshed.
+        gauges.latest = None
