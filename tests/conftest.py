@@ -3,7 +3,11 @@ import pytest
 
 from sourcehaven.config import Settings
 
-pytest_plugins: list[str] = ["tests.support.app", "tests.support.visitors"]
+pytest_plugins: list[str] = [
+    "tests.support.app",
+    "tests.support.telemetry",
+    "tests.support.visitors",
+]
 
 
 @pytest.fixture(autouse=True)

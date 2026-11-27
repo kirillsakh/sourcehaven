@@ -83,6 +83,10 @@ class Settings(BaseSettings):
     session_idle_hours: int = 24
     session_absolute_days: int = 7
 
+    # Exporting, instrumenting and the endpoints are configured through the standard OTEL_*
+    # variables; this switch only decides whether any of it is created.
+    telemetry_enabled: bool = False
+
     @model_validator(mode="after")
     def reject_unsafe_combinations(self) -> Self:
         if self.embedding_provider == "tei" and not self.embedding_model_revision:
