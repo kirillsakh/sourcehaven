@@ -13,6 +13,7 @@ from pydantic import SecretStr
 from sourcehaven import __version__
 from sourcehaven.cli import main
 from sourcehaven.config import Settings
+from sourcehaven.telemetry.setup import ServiceName, Telemetry, disabled_telemetry
 
 
 def test_version_is_set() -> None:
@@ -96,18 +97,39 @@ def test_openapi_command_prints_schema_offline(
     assert "/api/health/live" in cast("dict[str, object]", schema["paths"])
 
 
+def _fake_observability(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> Telemetry:
+    """Replace start and stop of observability so no test touches the root log handlers."""
+    telemetry: Telemetry = disabled_telemetry()
+
+    def start(settings: Settings, service: ServiceName) -> Telemetry:
+        events.append(f"start {service}")
+        return telemetry
+
+    def stop(stopped: Telemetry) -> None:
+        assert stopped is telemetry
+        events.append("stop")
+
+    monkeypatch.setattr("sourcehaven.cli.start_observability", start)
+    monkeypatch.setattr("sourcehaven.cli.stop_observability", stop)
+    return telemetry
+
+
 def test_serve_runs_uvicorn_behind_the_trusted_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     _use_offline_settings(monkeypatch)
     monkeypatch.setenv("SOURCEHAVEN_TRUSTED_PROXY", "10.0.0.1")
+    events: list[str] = []
+    _fake_observability(monkeypatch, events)
     calls: list[tuple[object, dict[str, object]]] = []
 
     def record_run(app: object, **options: object) -> None:
+        events.append("run")
         calls.append((app, options))
 
     monkeypatch.setattr("sourcehaven.cli.uvicorn.run", record_run)
 
     assert main(["serve"]) == 0
 
+    assert events == ["start sourcehaven-api", "run", "stop"]
     assert len(calls) == 1
     app, options = calls[0]
     assert isinstance(app, FastAPI)
@@ -117,16 +139,38 @@ def test_serve_runs_uvicorn_behind_the_trusted_proxy(monkeypatch: pytest.MonkeyP
         "proxy_headers": True,
         "forwarded_allow_ips": "10.0.0.1",
         "access_log": False,
+        "log_config": None,
     }
+
+
+def test_serve_stops_observability_when_uvicorn_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_offline_settings(monkeypatch)
+    events: list[str] = []
+    _fake_observability(monkeypatch, events)
+
+    def fail_run(app: object, **options: object) -> None:
+        raise OSError("address already in use")
+
+    monkeypatch.setattr("sourcehaven.cli.uvicorn.run", fail_run)
+
+    with pytest.raises(OSError, match="address already in use"):
+        main(["serve"])
+
+    assert events == ["start sourcehaven-api", "stop"]
 
 
 def test_worker_runs_until_a_termination_signal(monkeypatch: pytest.MonkeyPatch) -> None:
     _use_offline_settings(monkeypatch)
     container: object = object()
     seen: list[object] = []
+    events: list[str] = []
+    expected_telemetry: Telemetry = _fake_observability(monkeypatch, events)
 
     @asynccontextmanager
-    async def fake_build_container(settings: Settings) -> AsyncIterator[object]:
+    async def fake_build_container(
+        settings: Settings, *, telemetry: Telemetry
+    ) -> AsyncIterator[object]:
+        assert telemetry is expected_telemetry
         yield container
 
     async def fake_run_worker(running: object, *, stop: asyncio.Event) -> None:
@@ -141,3 +185,4 @@ def test_worker_runs_until_a_termination_signal(monkeypatch: pytest.MonkeyPatch)
     assert main(["worker"]) == 0
 
     assert seen == [container]
+    assert events == ["start sourcehaven-worker", "stop"]

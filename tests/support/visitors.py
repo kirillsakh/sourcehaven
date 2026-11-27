@@ -17,8 +17,9 @@ from sourcehaven.sessions.service import ResolvedSession, SessionService
 from sourcehaven.storage.db import owner_session
 from sourcehaven.storage.models import Chunk, DocumentVersion, Turn, TurnSource
 from sourcehaven.storage.repositories.chunks import count_chunks
+from sourcehaven.telemetry.setup import Telemetry
 from sourcehaven.worker.runner import run_once
-from tests.support.app import ApiClient, ApiClientFactory
+from tests.support.app import DEFAULT_CLIENT_ADDRESS, ApiClient, ApiClientFactory
 from tests.support.db import TestDatabaseUrls
 from tests.support.jobs import retire_all_jobs
 from tests.support.streaming import SseEvent, SseStream, StreamingASGITransport, parse_sse
@@ -255,9 +256,16 @@ async def make_visitor(make_api_client: ApiClientFactory) -> AsyncIterator[Visit
             *,
             overrides: ContainerOverrides | None = None,
             settings_overrides: Mapping[str, object] | None = None,
+            telemetry: Telemetry | None = None,
+            client_address: tuple[str, int] = DEFAULT_CLIENT_ADDRESS,
         ) -> Visitor:
             client: ApiClient = await stack.enter_async_context(
-                make_api_client(overrides=overrides, settings_overrides=settings_overrides)
+                make_api_client(
+                    overrides=overrides,
+                    settings_overrides=settings_overrides,
+                    telemetry=telemetry,
+                    client_address=client_address,
+                )
             )
             return await _start_session(client)
 
@@ -313,10 +321,15 @@ async def ready_visitor(
         *fixture_names: str,
         overrides: ContainerOverrides | None = None,
         settings_overrides: Mapping[str, object] | None = None,
+        telemetry: Telemetry | None = None,
+        client_address: tuple[str, int] = DEFAULT_CLIENT_ADDRESS,
     ) -> ReadyVisitor:
         await retire_all_jobs(database_urls.maintenance)
         visitor: Visitor = await make_visitor(
-            overrides=overrides, settings_overrides=settings_overrides
+            overrides=overrides,
+            settings_overrides=settings_overrides,
+            telemetry=telemetry,
+            client_address=client_address,
         )
         document_ids: list[str] = await _upload_and_ingest(visitor, fixture_names)
         await visitor.start_conversation()

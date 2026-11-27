@@ -9,9 +9,10 @@ import uvicorn
 from pydantic import SecretStr
 
 from sourcehaven.api.app import create_app
-from sourcehaven.composition import build_container
+from sourcehaven.composition import build_container, start_observability, stop_observability
 from sourcehaven.config import Settings
 from sourcehaven.migrations import upgrade_database
+from sourcehaven.telemetry.setup import Telemetry
 from sourcehaven.worker.runner import run_worker
 
 COMMANDS: dict[str, str] = {
@@ -79,14 +80,20 @@ def migrate(settings: Settings) -> int:
 
 
 def serve(settings: Settings) -> int:
-    uvicorn.run(
-        create_app(settings),
-        host="0.0.0.0",
-        port=8000,
-        proxy_headers=True,
-        forwarded_allow_ips=settings.trusted_proxy,
-        access_log=False,
-    )
+    telemetry: Telemetry = start_observability(settings, "sourcehaven-api")
+    try:
+        uvicorn.run(
+            create_app(settings, telemetry=telemetry),
+            host="0.0.0.0",
+            port=8000,
+            proxy_headers=True,
+            forwarded_allow_ips=settings.trusted_proxy,
+            access_log=False,
+            # None keeps uvicorn's loggers propagating to the JSON root handler.
+            log_config=None,
+        )
+    finally:
+        stop_observability(telemetry)
     return 0
 
 
@@ -96,19 +103,23 @@ def print_openapi(settings: Settings) -> int:
 
 
 def worker(settings: Settings) -> int:
-    asyncio.run(_run_worker_until_signalled(settings))
+    telemetry: Telemetry = start_observability(settings, "sourcehaven-worker")
+    try:
+        asyncio.run(_run_worker_until_signalled(settings, telemetry))
+    finally:
+        stop_observability(telemetry)
     print("sourcehaven worker: stopped", file=sys.stderr)
     return 0
 
 
-async def _run_worker_until_signalled(settings: Settings) -> None:
+async def _run_worker_until_signalled(settings: Settings, telemetry: Telemetry) -> None:
     stop: asyncio.Event = asyncio.Event()
     loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
     signals: tuple[signal.Signals, ...] = (signal.SIGTERM, signal.SIGINT)
     for signal_number in signals:
         loop.add_signal_handler(signal_number, stop.set)
     try:
-        async with build_container(settings) as container:
+        async with build_container(settings, telemetry=telemetry) as container:
             await run_worker(container, stop=stop)
     finally:
         for signal_number in signals:

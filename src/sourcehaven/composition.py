@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 import httpx
 from langchain_core.language_models import BaseChatModel
+from opentelemetry.instrumentation.httpx import HTTPX2ClientInstrumentor, HTTPXClientInstrumentor
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from sourcehaven.config import Settings
@@ -31,6 +32,8 @@ from sourcehaven.storage.db import (
 )
 from sourcehaven.storage.files import FileStore, LocalFileStore
 from sourcehaven.storage.repositories.embedding_configs import ensure_embedding_config
+from sourcehaven.telemetry.logs import configure_logging
+from sourcehaven.telemetry.setup import ServiceName, Telemetry, build_telemetry, disabled_telemetry
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -51,6 +54,7 @@ class AppContainer:
     chat_model: BaseChatModel
     count_prompt_tokens: Callable[[str], int]
     embedding_config_id: int
+    telemetry: Telemetry
 
 
 @dataclass(frozen=True)
@@ -135,7 +139,10 @@ async def select_prompt_token_counter(
 
 @asynccontextmanager
 async def build_container(
-    settings: Settings, overrides: ContainerOverrides | None = None
+    settings: Settings,
+    overrides: ContainerOverrides | None = None,
+    *,
+    telemetry: Telemetry | None = None,
 ) -> AsyncIterator[AppContainer]:
     """Create the application's collaborators and release them on exit.
 
@@ -145,6 +152,7 @@ async def build_container(
     Args:
         settings: Application settings.
         overrides: Collaborators to use instead of the ones built from `settings`.
+        telemetry: The process's telemetry; `None` means disabled telemetry.
 
     Yields:
         The container; its engine and HTTP client are closed when the block exits.
@@ -191,6 +199,7 @@ async def build_container(
             chat_model=chat_model,
             count_prompt_tokens=count_prompt_tokens,
             embedding_config_id=embedding_config_id,
+            telemetry=telemetry or disabled_telemetry(),
         )
 
 
@@ -205,3 +214,34 @@ def build_ingestion_pipeline(container: AppContainer) -> IngestionPipeline:
         embedding_config_id=container.embedding_config_id,
         clock=container.clock,
     )
+
+
+def start_observability(settings: Settings, service: ServiceName) -> Telemetry:
+    """Configure JSON logging and, when enabled, build telemetry and instrument HTTP clients.
+
+    Call once per process before creating the application or container, and pair it with
+    `stop_observability`.
+
+    Args:
+        settings: Application settings.
+        service: The `service.name` of this process.
+    """
+    configure_logging(service=service, environment=settings.environment)
+    telemetry: Telemetry = build_telemetry(settings, service)
+    if telemetry.enabled:
+        # openai calls go through httpx2 and TEI calls through httpx, so both are instrumented.
+        HTTPXClientInstrumentor().instrument(
+            tracer_provider=telemetry.tracer_provider, meter_provider=telemetry.meter_provider
+        )
+        HTTPX2ClientInstrumentor().instrument(
+            tracer_provider=telemetry.tracer_provider, meter_provider=telemetry.meter_provider
+        )
+    return telemetry
+
+
+def stop_observability(telemetry: Telemetry) -> None:
+    """Undo `start_observability`: uninstrument the HTTP clients, then flush and shut down."""
+    if telemetry.enabled:
+        HTTPXClientInstrumentor().uninstrument()
+        HTTPX2ClientInstrumentor().uninstrument()
+    telemetry.shutdown()
