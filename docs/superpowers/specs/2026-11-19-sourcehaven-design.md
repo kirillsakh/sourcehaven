@@ -903,6 +903,8 @@ Each has a title and description from the Metadata API, a canonical URL, and Ope
   - **Fields:** timestamp, level, request id, route, status, duration, owner id (UUID only), document, job and turn ids, error codes, token usage and cost.
   - **Never logged:** document text, questions, answers, filenames, raw IPs, cookies or API keys.
   - **Uvicorn access logs:** replaced with this logger so query strings and headers aren't dumped.
+  - **Built (observability stage 1, 2026-11-27):** every log line is JSON from `configure_logging`, with `trace_id` and `span_id` when a trace is active. Exceptions are logged as their class name and a stack without source lines. Each request writes one line (method, route template, status, duration), and the trace id is returned as `x-request-id`.
+  - **Telemetry switch:** `SOURCEHAVEN_TELEMETRY_ENABLED` (default `false`) turns on OpenTelemetry traces and metrics, exported over OTLP with the standard `OTEL_*` variables. When it is off nothing is instrumented or exported, and logs are still JSON.
 - **Health:**
   - `GET /api/health/live` returns 200 while the process can serve.
   - `GET /api/health/ready` checks database connectivity, that migrations are at head, TEI readiness, and that TEI's model matches the active embedding config.
@@ -917,7 +919,7 @@ Each has a title and description from the Metadata API, a canonical URL, and Ope
   - **Resource limits:** Compose CPU and memory limits per service.
 - **Secrets:** `.env` on the host (git-ignored), with placeholders in `.env.example`. It holds `OPENAI_API_KEY`, `TURNSTILE_SECRET_KEY`, the database passwords for the app and maintenance roles, and the rate-limit HMAC key.
 - **Migrations:** Alembic, packaged with the app and run by `sourcehaven migrate` in a one-shot Compose service before `api` and `worker` start.
-- **Advanced observability:** metrics, tracing, dashboards and alerting were deferred [R]; designed on 2026-11-27 (owner decision) in `2026-11-21-observability-design.md`: built locally before M3, the monitoring server deployed in M7. The spending ledger and per-turn usage columns are the bookkeeping that the limits and evaluation need.
+- **Advanced observability:** metrics, tracing, dashboards and alerting were deferred [R]; designed on 2026-11-27 (owner decision) in `2026-11-21-observability-design.md`: stage 1 (instrumentation, JSON logging, the local stack, dashboards and alerts) is built, and the monitoring server is deployed in M7 (§15). The spending ledger and per-turn usage columns are the bookkeeping that the limits and evaluation need.
 
 ### 12.1 Hosting proposal (not provisioned) [A6]
 
@@ -1076,6 +1078,7 @@ Each milestone is a set of atomic commits with tests and documentation.
    - Production Compose with Caddy.
    - Backup/restore scripts and a restore drill.
    - README and runbook.
+   - The monitoring deployment of observability design §10 (stage 2): a second server (Prometheus, Loki, Tempo, Grafana, Alloy) reached over Tailscale, firewalls, the app server's Alloy, the contact point and dead-man's switch, and every alert verified once. The steps and the open owner decisions are in `deploy/observability/README.md`.
    - Live evaluation run.
    - Pre-launch checklist (below).
 
@@ -1106,7 +1109,7 @@ Each milestone is a set of atomic commits with tests and documentation.
 | LangGraph | Multi-step agent/tool workflows; its checkpointer must be owner-scoped | Tools or branching workflows enter scope |
 | Shared public sources (e.g. Wikidata graph mirror) | Separate read-only store behind the retrieval service with an explicit publication policy; never merged with private data | Separate design and publication decision |
 | Qdrant or a dedicated vector store | Retrieval and chunk storage behind repositories; Postgres stays the source of truth | Millions of vectors, multivector or sparse needs |
-| Advanced observability | JSON logs with ids already; add OpenTelemetry later | Operational need |
+| Advanced observability | Stage 1 built: OpenTelemetry, JSON logs, local stack, dashboards, alerts. Remaining: the monitoring server (M7), cost metrics (M3), continuous profiling (Pyroscope, optional) | M7; the spending ledger; a demo need |
 
 ---
 

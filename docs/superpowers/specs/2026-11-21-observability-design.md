@@ -1,6 +1,7 @@
 # Observability — design
 
-- **Status:** approved by the owner on 2026-11-27
+- **Status:** approved by the owner on 2026-11-27; **stage 1 built; M7 pending** (§12 records what
+  the build settled and corrected)
 - **Date:** 2026-11-21
 - **Parent:** [`2026-11-19-sourcehaven-design.md`](2026-11-19-sourcehaven-design.md) §12 (operations:
   logging, health; "advanced observability deferred"), §12.1 (hosting), §15 (M7), §16 (roadmap
@@ -183,17 +184,32 @@ flowchart LR
 
 - **Direction of data:** the app server pushes to the monitoring server: Prometheus remote write,
   Loki push, OTLP to Tempo. Push keeps the monitoring server free of inbound access to the app
-  server, and Alloy buffers in its write-ahead log while the monitoring server is briefly down [P].
+  server. How much survives an outage differs by signal (the next bullet) [P].
+- **Durability, corrected after the build (2026-11-27):**
+  - Alloy's write-ahead log on disk buffers the **scraped metrics** that it sends by remote write
+    (host, containers, Postgres, TEI, Caddy).
+  - **App metrics, traces and logs** (OTLP exporters and Loki push) are retried from memory for
+    about five minutes. An outage longer than that, or an Alloy restart during one, loses what had
+    not been sent. Cumulative counters recover their totals afterwards; the traces and log lines of
+    the gap are lost.
+  - A two-minute outage lost nothing in the local run of the production stack.
+  - Whether to add a file-backed queue to Alloy's OpenTelemetry exporters is **open for M7** (the
+    owner decides, §12.5). The earlier wording, that the write-ahead log buffers everything, was
+    wrong.
 - **Transport between servers:** both servers join the same Tailscale network, and the app server's
   Alloy sends to the monitoring server's Tailscale address. That traffic is encrypted, and neither
   server opens a port for it [P]. Hetzner's private network is not required. If the owner prefers
   it, it works with the same configuration and different addresses, but the traffic is unencrypted
   unless TLS is added.
 - **Access:**
-  - Grafana listens only on the monitoring server's Tailscale interface. Prometheus, Loki and Tempo
-    listen only on Tailscale and localhost [P].
+  - Grafana, Prometheus, Loki and Tempo's OTLP port are published only on the monitoring server's
+    Tailscale address, `MONITORING_BIND_ADDRESS`, never `0.0.0.0` (Docker's published ports bypass
+    host firewalls). **As built, they do not listen on localhost:** Grafana reaches the three
+    backends on the Compose network, so localhost is not needed. A second `127.0.0.1` mapping can be
+    added for local `curl` [P].
   - The Hetzner firewall allows no inbound traffic to the monitoring server at all; Tailscale works
-    over outbound connections [P, U: confirm Tailscale's NAT traversal on Hetzner].
+    over outbound connections [P; still to confirm on the real servers at M7: Tailscale's NAT traversal
+    on Hetzner].
   - Grafana keeps its own login on top of Tailscale. Anonymous access is off and sign-up is off.
 - **The outside probe:**
   - The monitoring server's Alloy runs a blackbox probe of the public URL (`/` and
@@ -215,7 +231,9 @@ flowchart LR
 ### 4.2 Local (Compose overlay, for development and demos)
 
 ```
-api, worker --OTLP--> Alloy --OTLP--> otel-lgtm (Collector, Prometheus, Loki, Tempo, Grafana)
+api, worker --OTLP--> Alloy --OTLP metrics--------> otel-lgtm: Prometheus
+                       |      --OTLP traces--------> otel-lgtm: collector -> Tempo
+                       |      --remote write, Loki push--> Prometheus, Loki
                        |  scrape TEI, Caddy, Postgres; host, container and Docker log data
 Grafana UI: 127.0.0.1:3001 only
 ```
@@ -225,29 +243,34 @@ Grafana UI: 127.0.0.1:3001 only
   `docker compose -f compose.yaml -f compose.dev.yaml -f compose.observability.yaml up -d`, or a
   short helper [B].
 - **Ports:** nothing but Grafana's UI is published, and only on `127.0.0.1`. The API and worker
-  reach Alloy on the Compose network, and Alloy reaches `otel-lgtm`'s built-in collector by service
-  name (`http://otel-lgtm:4318`). The OTLP ports are never published, so they cannot clash with the
-  collector inside `otel-lgtm` [P].
+  reach Alloy on the Compose network, and Alloy reaches `otel-lgtm` by service name. Traces go to its
+  built-in collector (`http://otel-lgtm:4318`), because its Tempo receives OTLP only on loopback.
+  The OTLP ports are never published, so they cannot clash with the collector inside `otel-lgtm`
+  [P].
 - **Same in both environments, from `deploy/observability/`:**
   - the app's telemetry settings and Alloy's collection configuration (receivers, scrapes, log
     collection, the privacy-related relabelling);
-  - the dashboards and the alert rules.
-- **Different in each environment:**
-  - Locally, Alloy exports everything as OTLP to `otel-lgtm`.
-  - In production, Alloy exports metrics by Prometheus remote write, logs to Loki and traces to
-    Tempo on the monitoring server.
-  - The export targets sit in their own Alloy configuration file per environment [P].
-- **Dashboards and alerts in `otel-lgtm`:** they are mounted from the repository into the image's
-  Grafana provisioning directories [U: the exact paths and whether the image's start script keeps
-  extra provisioning files; check with `docker exec` on the pinned tag].
-- **Pinning:** `otel-lgtm` is pinned to a specific tag. Its metrics backend is Prometheus [U: confirm
-  in the pinned tag's contents, since older tags used Mimir].
-- **Retention:** set through the image's environment, for example Prometheus's retention flag through
-  `PROMETHEUS_EXTRA_ARGS` [U].
+  - the dashboards and the alert rules;
+  - the data-source UIDs, and Alloy's export file (ruling 1 in §12.1).
+- **Different in each environment, as built:** only the URLs. Both environments use the same
+  protocols (app metrics as OTLP to Prometheus's OTLP receiver, scraped metrics by remote write,
+  logs by Loki push, traces as OTLP), so metric names, labels and log labels are identical. One
+  `export.alloy` reads its four URLs from environment variables. This replaces the two export files
+  that this design first proposed.
+- **Dashboards and alerts in `otel-lgtm`:** the dashboards and alert rules are mounted from the
+  repository into the image's Grafana provisioning directories
+  (`/otel-lgtm/grafana/conf/provisioning/{datasources,dashboards,alerting}`). The image keeps extra
+  files there. The repository's `datasources.yaml` is mounted over the image's own data-source file.
+- **Pinning:** `otel-lgtm` is pinned to 0.41.0. Its metrics backend is Prometheus 3.16, started with
+  the OTLP and remote-write receivers and exemplar storage; older tags used Mimir.
+- **Retention:** 3 days, set through the image's `PROMETHEUS_EXTRA_ARGS`, `LOKI_EXTRA_ARGS` and
+  `TEMPO_EXTRA_ARGS` (Tempo's `-backend-worker.compaction.block-retention=72h`). See §12.2 for the
+  one unverified detail.
 - **What the local demo cannot show:**
   - The blackbox probe and the "no telemetry from the app server" alert run on the monitoring
     server; locally the probe can target the local Caddy from Alloy instead [B].
-  - Host metrics on a Mac show Docker Desktop's VM, not the Mac. That is acceptable for demos.
+  - Host and container metrics on a Mac show Docker Desktop's VM, not the Mac. That is acceptable
+    for demos (ruling 5 in §12.1).
 - **Compatibility:** local Docker is Engine 20.10 with Compose v2.10. The overlay must use only
   features those versions support; for example, no `include:` and no newer `depends_on` options [P].
 
@@ -257,7 +280,8 @@ Grafana UI: 127.0.0.1:3001 only
 - **Expected volume:** at modest traffic the monitoring server stays well inside 2 vCPU / 4 GB and
   a 40 GB disk.
 - **Memory limits:** each component has a Compose memory limit so that none can starve the others.
-  The values are set by measuring the local stack [B].
+  The values were set by measuring the local runs (§12.4). Re-measure them in M7 after hours of
+  running.
 - **Backups:** the monitoring server is backed up (Hetzner snapshots or backups) so its data survives
   a disk failure [P]. Grafana's own state is provisioned from the repository, so the data volumes are
   what the backups protect.
@@ -319,11 +343,11 @@ These extend parent §12's "never logged" list to every signal [P]:
 
 ### 6.1 Setup
 
-- **Packages:** OpenTelemetry API, SDK and OTLP exporter, plus the FastAPI, SQLAlchemy, httpx and
-  logging instrumentations, become **runtime dependencies**. Production containers need them [P].
-  - [U] Before adding them, confirm Python 3.14 support from the packages' own metadata and release
-    notes. Evidence so far: OpenTelemetry Python supports 3.10 and newer, and 1.45 / 0.66b1 is
-    reported running on 3.14.
+- **Packages:** OpenTelemetry API, SDK and OTLP exporter (1.45.2) plus the FastAPI and httpx
+  instrumentations (0.66b2) are the **runtime dependencies**. Production containers need them [P].
+  There is no SQLAlchemy instrumentation and no logging instrumentation (§12.1).
+  - Python 3.14 support was confirmed from the packages' metadata: all declare `>=3.10`, carry the
+    3.14 classifier and are pure Python.
   - The project rule forbids downgrading Python. If a needed package does not support 3.14, stop and
     report it to the owner.
 - **Configuration:**
@@ -351,8 +375,11 @@ These extend parent §12's "never logged" list to every signal [P]:
 
 - **Automatic:**
   - FastAPI server spans per request;
-  - SQLAlchemy spans per statement;
-  - httpx client spans for TEI and OpenAI calls.
+  - a span per database statement, from the app's own listener on SQLAlchemy's cursor events (§12.1).
+    It records the statement with placeholders and no parameters, and **only inside an existing
+    trace**: untraced health probes, worker polling and startup create no one-span traces;
+  - httpx client spans for TEI calls, and httpx2 client spans for OpenAI calls (the `openai`
+    package uses `httpx2`, which the httpx instrumentation alone does not see).
 - **Manual spans** in the app's own terms [P; names are the builder's within these]:
   - **Question:** `qa.answer` (the whole turn, ending when the stream ends or is cancelled).
     Children:
@@ -362,27 +389,34 @@ These extend parent §12's "never logged" list to every signal [P]:
     - `qa.select_quotes`, with the outcome: selected, fallback or timeout;
     - `qa.store_turn`.
   - **Generation:**
-    - The `qa.generate` span follows OpenTelemetry's GenAI semantic conventions where they fit:
-      `gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`,
-      `gen_ai.usage.output_tokens`, and the finish reason.
+    - The `qa.generate` span follows OpenTelemetry's GenAI semantic conventions (Development
+      status) where they fit: `gen_ai.provider.name` (which replaced `gen_ai.system`),
+      `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`,
+      `gen_ai.usage.output_tokens` and `gen_ai.response.finish_reasons`. The app defines the names
+      itself, because the Python constants sit in a private, deprecated module.
     - No prompt or completion content.
-    - An event marks the first token [U: current state of the GenAI conventions].
+    - The time to first token is the span attribute `gen_ai.response.time_to_first_chunk`
+      (seconds), not an event, as the conventions now define it.
   - **Ingestion:** `ingest.job`, with children `ingest.parse`, `ingest.split`, `ingest.embed` (one
     child per batch) and `ingest.publish`. Attributes: page count, passage count, attempt number,
     error code.
 - **Streaming:** the request span and `qa.answer` stay open until the SSE stream finishes, so a
   trace shows the whole answer, including time to first token.
 - **The worker:** a job claimed from the Postgres queue starts a new trace. Linking it back to the
-  upload request's trace by storing a trace context on the job row is optional [B]. A link would be
-  nice for the demo, but it needs a column.
-- **Request id:** the trace id is the request id that parent §12 asks for. It is returned to the
-  client in a response header, `traceparent` or `X-Request-ID`, [B].
+  upload request's trace needs a column on the job row. **The owner decided on 2026-11-27 that the
+  link stays deferred.**
+- **Request id:** the trace id is the request id that parent §12 asks for. It is returned in the
+  `x-request-id` response header, except for unhandled-exception 500 responses, whose log line
+  still carries the trace id.
 
 ### 6.3 Metrics
 
 Exported over OTLP to Alloy, which forwards them to Prometheus. Names follow OpenTelemetry
-conventions and appear in Prometheus with units as suffixes [P; U: Prometheus 3 OTLP name
-translation].
+conventions and appear in Prometheus with units as suffixes [P]. Prometheus 3.16's OTLP receiver turns the unit `s`
+into `_seconds`, adds `_total` to counters and sets `job` from `service.name`, for example
+`sourcehaven_answer_time_to_first_token_seconds_bucket`, `sourcehaven_answers_total` and
+`http_server_request_duration_seconds_bucket`. Alloy's own OTLP receiver also exports an
+`http_server_request_duration_seconds` series, so app queries filter on `job="sourcehaven-api"`.
 
 | Instrument | Kind | Labels |
 |---|---|---|
@@ -402,6 +436,11 @@ translation].
 | `sourcehaven.ingestion.queue.oldest_age` | gauge (s) | — |
 | `sourcehaven.streams.active` | up-down counter | — |
 
+- **Recording rules, as built:**
+  - A stream that ends because of the model's length limit counts as `interrupted` (with an error
+    code on the span), as the stored turn does.
+  - The answer, retrieval and ingestion stage durations are recorded only when the step succeeds.
+    Failures are counted, not timed.
 - **Queue gauges:** the worker reads the queue gauges with one cheap query each export interval.
   It runs as the maintenance role or through a narrow function, because the queue spans owners [B].
 - **Instrument what exists now** [P, after the builder check]:
@@ -418,6 +457,10 @@ translation].
 
 - **Formatter:** the JSON formatter from parent §12, built now. Fields: timestamp, level, logger,
   message, `trace_id`, `span_id`, service, plus the ids and codes §5 allows [P].
+  - An exception is logged as its class name and a `stack` of `file:line in function` frames,
+    **without source lines**, because source lines can hold literals such as document text.
+  - The request line's `route` is resolved the way OpenTelemetry resolves `http.route`, through
+    FastAPI's route matching, so nested routers give the full template.
 - **Where it is configured:** in the composition root for `serve` and `worker`. Uvicorn's access
   log stays off (as today), and the request span plus one structured line per request replace it.
 - **Which containers' logs are shipped** [P, after the builder check]: only `api` and `worker`,
@@ -429,7 +472,9 @@ translation].
   - Shipping them later needs a scrubbing step and its own privacy test.
 - **Destination:** logs go to stdout; Alloy collects them from Docker and sends them to Loki.
   Labels: `service`, `level`, `environment` only; everything else is in the JSON body and
-  queryable [P].
+  queryable [P]. Loki 3.7 adds a `service_name` label by default. The production `loki.yaml`
+  switches it off (`discover_service_name: []`), and the local `otel-lgtm` keeps it as a copy of
+  `service`, so no data differs.
 - **Today:** the app configures no logging, so only warnings reach stderr through Python's
   last-resort handler. Building the formatter is part of this work.
 
@@ -438,16 +483,23 @@ translation].
 - Host: Alloy's built-in node-exporter component.
 - Containers: Alloy's cAdvisor component, with the Docker socket mounted read-only. This is a known
   privilege: Alloy runs with a minimal configuration and no published ports [P].
+  - cAdvisor also needs `/sys` and `/var/lib/docker`, both read-only. Without them it sees only its
+    own container, on Linux as well as on Docker Desktop. The `/var/lib/docker` mount gives Alloy
+    direct file access to every volume (uploads, the database); the socket is already
+    root-equivalent, but the owner rules on it for M7 (§12.5).
+  - Container labels are not stored, except the Compose service name, so the label set stays small.
 - **Postgres:**
   - Alloy's Postgres exporter component.
   - It connects as a new `sourcehaven_monitor` role that holds only `pg_monitor`. The role is created
     by `sourcehaven migrate`, with its password from the environment, like the other roles
-    [P; U: the role's exact grants for the metrics wanted].
+    [P]. `pg_monitor` plus an explicit `CONNECT` is enough for the metrics wanted. Only the
+    exporter's default collectors run, because none reads query text.
   - That role cannot read visitor tables.
-- **TEI:** its Prometheus endpoint [U: the port and path in TEI 1.9; TEI documents a separate
-  Prometheus port].
-- **Caddy:** its Prometheus metrics, served on an internal-only listener, never on the public site
-  [U: the current Caddy directive or admin endpoint].
+- **TEI:** scraped on its **API port**, `embeddings:80/metrics`. TEI 1.9 serves `/metrics` there, not
+  on a separate Prometheus port, which corrects this section's first version.
+- **Caddy:** the global `metrics` option, with the metrics served by a separate unpublished site,
+  `:2020 { metrics }`, on the Compose network. The admin endpoint stays private, and the public site
+  never serves them.
 - **The monitoring server** scrapes its own host and components the same way.
 
 ## 7. Dashboards and alerts
@@ -456,8 +508,10 @@ All are provisioned from `deploy/observability/grafana/` as files (data sources,
 JSON, alert rules, contact points). **Alert rules are Grafana-managed**, written as Grafana
 alerting provisioning YAML, because Grafana is the alerting engine (§3) and some rules use Loki.
 Prometheus rule files are not used [P, after the builder check]. **Data sources have fixed UIDs**
-that are the same in `otel-lgtm` and production, so the shared dashboards work in both. Editing them in the Grafana UI is for exploration; changes that
-matter are exported back to the repository [P].
+that are the same in `otel-lgtm` and production, so the shared dashboards work in both. The UIDs are
+`otel-lgtm`'s own: `prometheus`, `loki` and `tempo`. One `datasources.yaml`, with its URLs from
+environment variables, serves both environments. Editing in the Grafana UI is for exploration;
+changes that matter are exported back to the repository [P].
 
 **Dashboards:**
 
@@ -473,11 +527,12 @@ matter are exported back to the repository [P].
    of the monitoring server.
 
 - **Moving between signals:** a latency spike leads to example traces (exemplars) and from a trace
-  to its logs, through `trace_id` [P; U: exemplar support along the OTLP → Prometheus path].
-  If exemplars do not survive that path, the fallback is a dashboard panel listing the slowest
-  matching traces from a TraceQL query next to the latency chart. The demo path then starts from
-  that panel, and is still the acceptance gate [P, after the builder check]. The preferred demo
-  path:
+  to its logs, through `trace_id` [P].
+  - **Verified:** exemplars do survive the OTLP → Prometheus path, so the exemplar route is the one
+    that works, and it was walked through the query APIs (not clicked in a browser).
+  - The Overview also keeps a panel listing the slowest `qa.answer` traces from a TraceQL query next
+    to the latency chart, as the fallback; it is the same acceptance gate, and it works as well.
+  - The preferred demo path:
   ```
   Overview: p95 time to first token jumps
     → click an exemplar → the trace shows qa.generate waiting 6 s
@@ -496,10 +551,23 @@ matter are exported back to the repository [P].
 | Slow answers | p95 time to first token above 10 s for 15 minutes |
 | Ingestion stuck | the oldest queued or running job is older than 15 minutes |
 | TEI not ready | TEI's readiness or scrape fails for 5 minutes |
-| Disk | above 85 % on either server |
+| Disk | above 85 % on either server (FUSE file systems, `fuse\..+`, are excluded) |
 | Memory | a container restarted with OOM, or host memory above 90 % for 10 minutes |
 | LLM cost | today's cost (UTC day) above 80 % of the daily cap — **added in M3** with the cost metric and a cap gauge |
 | Certificate | the public certificate expires within 14 days |
+| Watchdog | always fires; routed to the dead-man's switch at M7 (§4.1) |
+
+- **As built:**
+  - Eleven rules, in one group evaluated every minute. Each rule's condition is a math expression
+    that fires on any returned series, because several queries return the value 0 when their
+    condition holds (for example `min(probe_success) < 1`) and Grafana treats 0 as normal.
+  - **No telemetry** uses `noDataState: OK`, not Alerting. `absent_over_time` returns an empty
+    result while data arrives, which Grafana reports as "no data", so Alerting would fire
+    permanently. This corrects the plan. It fires when the series goes absent, verified by silencing
+    the host. If Prometheus itself is unreachable, `execErrState: Error` covers it.
+  - The **Disk** rule and the dashboards exclude FUSE file systems: on Docker Desktop the bind-mounted
+    files are the Mac's own disk, and on Linux they are never the server's.
+  - "Memory" is split in two rules: Container OOM and Host memory.
 
 ## 8. Testing and checks
 
@@ -520,7 +588,12 @@ matter are exported back to the repository [P].
   - Loki's and Tempo's `-verify-config` (or each tool's equivalent);
   - JSON validity of the dashboards.
 
-  These run with the tools' pinned container images [B; U: the exact command for each tool].
+  These run with the tools' pinned container images, from `scripts/check-observability.sh`
+  (CI job `observability-config`): `alloy validate <dir>`, `promtool check config`, Loki
+  `-verify-config`, Tempo `-config.verify=true`, and `docker compose config` for both Compose
+  files. The script also fails if the monitoring Compose file publishes a port without a bind
+  address, if the pinned Grafana plugins differ from what Grafana reports, or if an alert
+  expression does not parse. The CI `integration` job runs twice, with telemetry off and on.
 - **Manual demo check:** a short script or README section that starts the local stack, asks a
   demo question, uploads a document, and lists what to click to show each signal.
 - Pre-commit keeps its current hooks. The configuration checks run in CI, and locally through a
@@ -536,15 +609,18 @@ matter are exported back to the repository [P].
 - A migration or `migrate` change for the `sourcehaven_monitor` role, and its password in
   `.env.example`.
 - `deploy/observability/`:
-  - `alloy/`: the shared app-server collection configuration, one export file per environment
-    (local, production), and the monitoring server's probing and self-monitoring configuration;
+  - `alloy/`: the shared app-server collection configuration (`collect.alloy`), one
+    environment-driven export file (`export.alloy`), the blackbox probe (`probe.alloy`) and the
+    monitoring server's own configuration (`monitoring.alloy`);
   - `prometheus/`, `loki/`, `tempo/`, used in production only;
-  - `grafana/provisioning/` with data sources, dashboards and alerting.
+  - `grafana/provisioning/` with data sources, dashboards and alerting, `grafana/dashboards/`, and
+    `grafana/grafana.env` (pinned plugins, no outbound features);
+  - `README.md`, the runbook.
 - `compose.observability.yaml`, the local overlay with `alloy` and `otel-lgtm`.
 - The monitoring server's Compose file (`deploy/observability/compose.monitoring.yaml`), with
   Prometheus, Loki, Tempo, Grafana and Alloy for probing and self-monitoring; used in M7.
-- **Image pins:** every image is pinned by version tag or digest, as parent §12 requires [U: the
-  current stable versions at planning time].
+- **Image pins:** every image is pinned by version tag or digest, as parent §12 requires (§12.2 lists
+  the versions).
 - `.env.example`: the telemetry switch and the endpoint variables.
 - **Docs:**
   - A README section "Observability" with a diagram, the local start command and, later,
@@ -556,7 +632,9 @@ matter are exported back to the repository [P].
 
 ## 10. Delivery
 
-Two stages, so the local part is useful before any server exists [P]:
+Two stages, so the local part is useful before any server exists [P]. **Stage 1 is built (2026-11-27)
+and M7 is pending.** The stage 1 checkpoint is
+`docs/superpowers/checkpoints/2026-11-27-observability-stage-1-complete.md`.
 
 1. **Now (before M3):**
    - the instrumentation, the JSON logging and the privacy tests;
@@ -573,6 +651,7 @@ Two stages, so the local part is useful before any server exists [P]:
    - deploy `compose.monitoring.yaml` and point the app server's Alloy at it;
    - set the contact point and verify every alert fires once, by stopping a container, filling a
      test disk and so on.
+   - The steps, with the open owner decisions, are in the runbook, `deploy/observability/README.md`.
    - Parent §15's M7 and §12 are amended to include this.
 
 ## 11. Left to the builder
@@ -583,3 +662,90 @@ Two stages, so the local part is useful before any server exists [P]:
 - Dashboard layout and panel details, within §7's contents.
 - How the configuration checks run in CI (§8).
 - The local start helper (§4.2).
+
+## 12. Stage 1 as built (2026-11-27)
+
+What building stage 1 settled or changed. Where it differs from the text above, this section and the
+corrected sections win.
+
+### 12.1 Plan rulings
+
+1. **One environment-driven export file** (`alloy/app-server/export.alloy`) replaces the two
+   per-environment files. Both environments use the same protocols, and only the URLs differ, so
+   metric names, labels and log labels are identical and one set of dashboards and alert rules works
+   in both (corrects §4.2 and §9).
+2. **Data-source UIDs are `otel-lgtm`'s own** (`prometheus`, `loki`, `tempo`). One shared
+   `datasources.yaml` replaces the image's file locally and is used as-is in production.
+3. **TEI is scraped on its API port** (`embeddings:80/metrics`), which corrects §6.5.
+4. **No SQLAlchemy instrumentation package.** `opentelemetry-instrumentation-sqlalchemy` 0.66b2
+   supports only SQLAlchemy below 2.1, and the lock has 2.1.9; against an unsupported version it
+   logs an error and does nothing. The app has its own statement-span listener on SQLAlchemy's
+   cursor events instead. It records placeholders, never parameters.
+5. **Locally, host and container metrics are those of Docker Desktop's VM.** Production mounts the
+   host's `/proc`, `/sys` and `/`. Per-container statistics do work on Docker Desktop.
+6. **Local logs go by Loki push** from Alloy to `otel-lgtm`'s Loki on the Compose network (the port
+   is not published).
+
+Findings that go with them:
+
+- `openai` imports `httpx2`, so the httpx instrumentation alone does not see OpenAI calls. The app
+  also instruments with the httpx2 instrumentation.
+- Without `OTEL_SEMCONV_STABILITY_OPT_IN=http` the instrumentations emit the old HTTP names. The
+  app sets the opt-in itself before instrumenting.
+- The FastAPI instrumentation cannot stop recording `client.address`, `user_agent.original`,
+  `url.path` or `url.query`; only an export-side filter removes them, so the exporter is wrapped
+  and spans are rebuilt without them.
+
+### 12.2 The [U] points, resolved
+
+| Point | Result |
+|---|---|
+| Python 3.14 support of the OpenTelemetry packages | Yes: `>=3.10`, 3.14 classifier, pure Python. |
+| SQLAlchemy instrumentation | Not usable with SQLAlchemy 2.1; own listener (ruling 4). |
+| GenAI conventions | `gen_ai.provider.name` replaces `gen_ai.system`; time to first chunk is a span attribute (§6.2). |
+| Prometheus 3 OTLP name translation | `_seconds`, `_total` and `job` from `service.name` (§6.3). |
+| Exemplars along the OTLP path | They arrive; the exemplar demo route works (§7). |
+| `otel-lgtm` paths and extra files | Provisioning under `/otel-lgtm/grafana/conf/provisioning/`; extra files are kept (§4.2). |
+| `otel-lgtm` metrics backend | Prometheus 3.16 with the OTLP and remote-write receivers (§4.2). |
+| Retention through the image's environment | `PROMETHEUS_EXTRA_ARGS`, `LOKI_EXTRA_ARGS` and `TEMPO_EXTRA_ARGS`. Tempo's block retention is set on the backend worker (72 h). Its scheduler keeps a 14-day default; which one governs deletion was not verified. |
+| Monitor role grants | `pg_monitor` and an explicit `CONNECT` (§6.5). |
+| TEI port and path | The API port, `/metrics` (ruling 3). |
+| Caddy metrics | Global `metrics` option and an unpublished `:2020` site (§6.5). |
+| Image pins | `otel-lgtm` 0.41.0, Alloy v1.21.3, Prometheus v3.16.0, Loki 3.7.10, Tempo 3.1.1, Grafana 13.3.1, each at least two weeks old. |
+| Check commands per tool | §8. |
+| Tailscale NAT traversal on Hetzner | Still to confirm at M7. |
+
+### 12.3 Execution rulings that change behaviour
+
+- The JSON log's `stack` holds frames without source lines (§6.4).
+- The request log's `route` is resolved like OpenTelemetry's `http.route` (§6.4).
+- Database statement spans exist only inside an existing trace (§6.2).
+- A stream ending at the model's length limit counts as `interrupted` (§6.3).
+- Stage and retrieval durations are recorded only on success (§6.3).
+- "No telemetry" uses `noDataState: OK` (§7): a correction to the plan.
+- The Disk rule and dashboards exclude FUSE file systems (§7).
+- Grafana's plugins are pinned and auto-update is off. The three data-source plugins are pinned to
+  the versions bundled in the image, five default app plugins are disabled, and analytics, the news
+  feed, Gravatar, external snapshots and public dashboards are off (`grafana/grafana.env`).
+- Alloy runs with `--disable-reporting`, and its files are mounted in a subdirectory
+  (`/etc/alloy/sourcehaven`), because `run /etc/alloy` also loads the image's own `config.alloy`.
+- cAdvisor needs `/sys` and `/var/lib/docker` read-only, besides the Docker socket (§6.5).
+- Prometheus, Loki and Tempo's OTLP port are published only on `MONITORING_BIND_ADDRESS` (§4.1).
+
+### 12.4 Measured limits
+
+Memory limits from `docker stats` after about ten minutes of running, with a floor for the small
+services: local overlay alloy 256m and `otel-lgtm` 1600m; monitoring server prometheus 768m, loki
+384m, tempo 512m, grafana 768m and alloy 256m. Re-measure in M7.
+
+### 12.5 Open for M7 and deferred
+
+- **Owner decisions at M7:**
+  - a file-backed queue for app metrics, traces and logs (§4.1);
+  - the `/var/lib/docker:ro` mount for Alloy (§6.5);
+  - the dead-man's switch and the contact point (§4.1, §7).
+- **Deferred:** cost metrics and the cost alert (with M3's ledger), the upload-to-job trace link
+  (owner decision), and Pyroscope (§1.2).
+- The operational steps and the rest of the M7 list (reboot ordering, Tailscale ACLs per port,
+  passwords, plugin pins moving with the Grafana tag, re-measuring limits, optional Prometheus size
+  retention and `GOMEMLIMIT`) are in the runbook, `deploy/observability/README.md`.
