@@ -43,6 +43,9 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        telemetry: [off, on]
     services:
       postgres:
         image: pgvector/pgvector:0.8.7-pg18
@@ -59,6 +62,7 @@ jobs:
           --health-retries 10
     env:
       SOURCEHAVEN_TEST_ADMIN_URL: postgresql+psycopg://sourcehaven_admin:devpassword@127.0.0.1:5432/postgres
+      SOURCEHAVEN_TEST_TELEMETRY: ${{ matrix.telemetry }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: astral-sh/setup-uv@v10.3.3
