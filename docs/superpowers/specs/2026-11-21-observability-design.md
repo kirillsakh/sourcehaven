@@ -1,6 +1,6 @@
 # Observability — design
 
-- **Status:** draft, awaiting the owner's approval
+- **Status:** approved by the owner on 2026-11-27
 - **Date:** 2026-11-21
 - **Parent:** [`2026-11-19-sourcehaven-design.md`](2026-11-19-sourcehaven-design.md) §12 (operations:
   logging, health; "advanced observability deferred"), §12.1 (hosting), §15 (M7), §16 (roadmap

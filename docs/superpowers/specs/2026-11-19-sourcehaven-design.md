@@ -917,7 +917,7 @@ Each has a title and description from the Metadata API, a canonical URL, and Ope
   - **Resource limits:** Compose CPU and memory limits per service.
 - **Secrets:** `.env` on the host (git-ignored), with placeholders in `.env.example`. It holds `OPENAI_API_KEY`, `TURNSTILE_SECRET_KEY`, the database passwords for the app and maintenance roles, and the rate-limit HMAC key.
 - **Migrations:** Alembic, packaged with the app and run by `sourcehaven migrate` in a one-shot Compose service before `api` and `worker` start.
-- **Advanced observability:** metrics, tracing, dashboards and alerting are deferred [R]. The spending ledger and per-turn usage columns are the bookkeeping that the limits and evaluation need.
+- **Advanced observability:** metrics, tracing, dashboards and alerting were deferred [R]; designed on 2026-11-27 (owner decision) in `2026-11-21-observability-design.md`: built locally before M3, the monitoring server deployed in M7. The spending ledger and per-turn usage columns are the bookkeeping that the limits and evaluation need.
 
 ### 12.1 Hosting proposal (not provisioned) [A6]
 
