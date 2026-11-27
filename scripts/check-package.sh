@@ -8,6 +8,7 @@ set -euo pipefail
 REQUIRED_PATHS=(
     "sourcehaven/migrations/versions/0001_baseline.py"
     "sourcehaven/migrations/versions/0002_drop_detected_language.py"
+    "sourcehaven/migrations/versions/0003_ingestion_queue_stats.py"
     "sourcehaven/prompts/answer_system.txt"
 )
 SDIST_SOURCE_PREFIX="src/"

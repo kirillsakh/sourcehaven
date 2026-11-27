@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import logging
 from typing import Final
 
@@ -10,6 +9,8 @@ from sourcehaven.composition import AppContainer, build_ingestion_pipeline
 from sourcehaven.domain.models import OwnerScope
 from sourcehaven.ingestion.pipeline import JOB_LEASE, ClaimedJob, IngestionPipeline
 from sourcehaven.storage.db import system_session
+from sourcehaven.worker.queue_stats import QueueGauges, sample_queue
+from sourcehaven.worker.waiting import wait_or_stop
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -71,6 +72,10 @@ async def run_worker(
     pipeline: IngestionPipeline = build_ingestion_pipeline(container)
     slots: asyncio.Semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
     async with asyncio.TaskGroup() as jobs:
+        if container.telemetry.enabled:
+            jobs.create_task(
+                sample_queue(container, QueueGauges(container.telemetry.meter), stop=stop)
+            )
         while not stop.is_set():
             await slots.acquire()
             job: ClaimedJob | None = None
@@ -78,7 +83,7 @@ async def run_worker(
                 job = await _try_claim(container)
             if job is None:
                 slots.release()
-                await _wait(stop, poll_seconds)
+                await wait_or_stop(stop, poll_seconds)
                 continue
             jobs.create_task(_process(pipeline, job, slots))
 
@@ -99,9 +104,3 @@ async def _process(pipeline: IngestionPipeline, job: ClaimedJob, slots: asyncio.
         logger.warning("ingestion job %s raised %s", job.job_id, type(error).__name__)
     finally:
         slots.release()
-
-
-async def _wait(stop: asyncio.Event, seconds: float) -> None:
-    with contextlib.suppress(TimeoutError):
-        async with asyncio.timeout(seconds):
-            await stop.wait()

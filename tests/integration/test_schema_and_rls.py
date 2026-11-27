@@ -285,6 +285,7 @@ async def test_security_definer_functions_are_private_to_the_app_role(
         ).all()
     assert [row[0] for row in rows] == [
         "sourcehaven_claim_ingestion_job",
+        "sourcehaven_ingestion_queue_stats",
         "sourcehaven_resolve_session",
     ]
     for _, security_definer, function_owner, config, executors in rows:

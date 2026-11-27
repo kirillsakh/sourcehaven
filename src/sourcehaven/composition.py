@@ -219,6 +219,7 @@ def build_ingestion_pipeline(container: AppContainer) -> IngestionPipeline:
         settings=container.settings,
         embedding_config_id=container.embedding_config_id,
         clock=container.clock,
+        telemetry=container.telemetry,
     )
 
 
