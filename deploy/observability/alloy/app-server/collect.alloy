@@ -1,0 +1,167 @@
+// Collection on the app server, shared by every environment. The export components it forwards to
+// (otelcol.exporter.otlphttp.*, loki.write.default, prometheus.remote_write.default) are defined in
+// export.alloy.
+//
+// Environment: DEPLOYMENT_ENVIRONMENT (the `environment` log label), POSTGRES_MONITOR_DSN (the
+// sourcehaven_monitor role) and, optionally, HOST_PROC, HOST_SYS and HOST_ROOT (where the host's
+// /proc, /sys and / are mounted; the defaults read the container's own view).
+
+// JSON, so Alloy's own log lines get a `level` label like the app's.
+logging {
+	format = "json"
+}
+
+// Traces and metrics from the api and worker (OTLP over HTTP only).
+otelcol.receiver.otlp "app" {
+	http {
+		endpoint = "0.0.0.0:4318"
+	}
+
+	output {
+		metrics = [otelcol.processor.batch.app.input]
+		traces  = [otelcol.processor.batch.app.input]
+	}
+}
+
+otelcol.processor.batch "app" {
+	output {
+		metrics = [otelcol.exporter.otlphttp.metrics.input]
+		traces  = [otelcol.exporter.otlphttp.traces.input]
+	}
+}
+
+// Logs: only the api, worker and Alloy containers are shipped (spec §6.4). Caddy, Postgres, TEI
+// and web logs can carry IP addresses, user agents, URLs or SQL parameters and stay in
+// `docker logs`.
+discovery.docker "containers" {
+	host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "shipped_logs" {
+	targets = discovery.docker.containers.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		regex         = "api|worker|alloy"
+		action        = "keep"
+	}
+
+	// The service label matches the traces' service.name.
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		regex         = "(api|worker)"
+		target_label  = "service"
+		replacement   = "sourcehaven-$1"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		regex         = "alloy"
+		target_label  = "service"
+		replacement   = "alloy"
+	}
+}
+
+loki.source.docker "containers" {
+	host       = "unix:///var/run/docker.sock"
+	targets    = discovery.relabel.shipped_logs.output
+	forward_to = [loki.process.logs.receiver]
+}
+
+// Labels are exactly service, level and environment; everything else stays in the JSON body.
+loki.process "logs" {
+	stage.json {
+		expressions = {
+			level    = "",
+			trace_id = "",
+		}
+	}
+
+	stage.labels {
+		values = {
+			level = "",
+		}
+	}
+
+	stage.static_labels {
+		values = {
+			environment = sys.env("DEPLOYMENT_ENVIRONMENT"),
+		}
+	}
+
+	forward_to = [loki.write.default.receiver]
+}
+
+// Scraped metrics, every 15 s.
+prometheus.exporter.unix "host" {
+	procfs_path = coalesce(sys.env("HOST_PROC"), "/proc")
+	sysfs_path  = coalesce(sys.env("HOST_SYS"), "/sys")
+	rootfs_path = coalesce(sys.env("HOST_ROOT"), "/")
+}
+
+prometheus.scrape "host" {
+	targets         = prometheus.exporter.unix.host.targets
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.default.receiver]
+}
+
+// cAdvisor reads the cgroup tree under /sys/fs/cgroup and the container layers under
+// /var/lib/docker, so the host's /sys and /var/lib/docker must be mounted at those paths. Container
+// labels become metric labels only for the Compose service name, keeping the label set small.
+prometheus.exporter.cadvisor "containers" {
+	docker_only                  = true
+	store_container_labels       = false
+	allowlisted_container_labels = ["com.docker.compose.service"]
+}
+
+prometheus.scrape "containers" {
+	targets         = prometheus.exporter.cadvisor.containers.targets
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.default.receiver]
+}
+
+// The default collectors only: none of them reads query text. Do not enable stat_statements or
+// any collector that exports pg_stat_activity.query, which can carry visitor content.
+prometheus.exporter.postgres "db" {
+	data_source_names = [sys.env("POSTGRES_MONITOR_DSN")]
+}
+
+prometheus.scrape "postgres" {
+	targets         = prometheus.exporter.postgres.db.targets
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.default.receiver]
+}
+
+// TEI serves /metrics on its API port.
+prometheus.scrape "tei" {
+	targets         = [{"__address__" = "embeddings:80"}]
+	job_name        = "tei"
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.default.receiver]
+}
+
+// Caddy's metrics site, reachable only on the Compose network.
+prometheus.scrape "caddy" {
+	targets         = [{"__address__" = "caddy:2020"}]
+	job_name        = "caddy"
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.default.receiver]
+}
+
+prometheus.exporter.self "alloy" { }
+
+// Exporter targets carry their own job label (integrations/self), which job_name does not replace.
+discovery.relabel "alloy" {
+	targets = prometheus.exporter.self.alloy.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "alloy"
+	}
+}
+
+prometheus.scrape "alloy" {
+	targets         = discovery.relabel.alloy.output
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.default.receiver]
+}

@@ -80,6 +80,12 @@ jobs:
           version: ${{ env.UV_VERSION }}
       - run: bash scripts/check-package.sh
 
+  observability-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: bash scripts/check-observability.sh
+
   frontend:
     runs-on: ubuntu-latest
     defaults:

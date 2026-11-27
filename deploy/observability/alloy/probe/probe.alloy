@@ -1,0 +1,25 @@
+// Blackbox probes of the site as a visitor sees it. PROBE_URL ends with a slash. For an HTTPS URL
+// the http prober also reports the certificate's expiry (probe_ssl_earliest_cert_expiry).
+
+prometheus.exporter.blackbox "site" {
+	config = "{ modules: { http_2xx: { prober: http, timeout: 10s } } }"
+
+	target {
+		name    = "home"
+		address = sys.env("PROBE_URL")
+		module  = "http_2xx"
+	}
+
+	target {
+		name    = "ready"
+		address = sys.env("PROBE_URL") + "api/health/ready"
+		module  = "http_2xx"
+	}
+}
+
+prometheus.scrape "probe" {
+	targets         = prometheus.exporter.blackbox.site.targets
+	scrape_interval = "30s"
+	scrape_timeout  = "15s"
+	forward_to      = [prometheus.remote_write.default.receiver]
+}

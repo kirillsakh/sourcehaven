@@ -1,0 +1,34 @@
+// Export targets of the app server's Alloy. Every environment uses the same protocols and only the
+// URLs differ: app metrics go as OTLP to Prometheus's OTLP receiver, scraped metrics by remote
+// write, logs by Loki push and traces as OTLP.
+
+prometheus.remote_write "default" {
+	endpoint {
+		url            = sys.env("PROMETHEUS_REMOTE_WRITE_URL")
+		send_exemplars = true
+	}
+
+	external_labels = {
+		host = sys.env("ALLOY_HOST"),
+	}
+}
+
+// The exporter appends /v1/metrics to the endpoint.
+otelcol.exporter.otlphttp "metrics" {
+	client {
+		endpoint = sys.env("PROMETHEUS_OTLP_URL")
+	}
+}
+
+// The exporter appends /v1/traces to the endpoint.
+otelcol.exporter.otlphttp "traces" {
+	client {
+		endpoint = sys.env("TRACES_OTLP_URL")
+	}
+}
+
+loki.write "default" {
+	endpoint {
+		url = sys.env("LOKI_PUSH_URL")
+	}
+}

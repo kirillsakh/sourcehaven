@@ -1,0 +1,73 @@
+# Local observability overlay: Alloy collects the app's traces, metrics and logs plus host,
+# container, Postgres, TEI and Caddy metrics, and sends them to the all-in-one grafana/otel-lgtm
+# image (Prometheus, Loki, Tempo and Grafana). Start it with
+#   docker compose -f compose.yaml -f compose.dev.yaml -f compose.observability.yaml up -d
+# Set SOURCEHAVEN_MONITOR_ROLE_PASSWORD (URL-safe characters) so `migrate` enables the monitor role.
+# Only Grafana is published, on http://127.0.0.1:3001. Retention is 3 days.
+# Memory limits: alloy 256m, otel-lgtm 1600m: about 50 % above the use `docker stats` measured with
+# the stack idle after a question and an upload (alloy 165 MiB, otel-lgtm 1.03 GiB, 2026-11-27).
+
+services:
+  api:
+    env_file: deploy/observability/app-telemetry.env
+    environment:
+      # compose.yaml also forwards this variable from .env through `environment`, and Compose
+      # versions differ in whether that or this `env_file` wins, so the overlay sets it again.
+      SOURCEHAVEN_TELEMETRY_ENABLED: "true"
+
+  worker:
+    env_file: deploy/observability/app-telemetry.env
+    environment:
+      SOURCEHAVEN_TELEMETRY_ENABLED: "true"
+
+  alloy:
+    image: grafana/alloy:v1.21.3
+    command:
+      - run
+      - --storage.path=/var/lib/alloy/data
+      # No anonymous usage reports to Grafana Labs.
+      - --disable-reporting
+      # Not /etc/alloy: `run <dir>` loads every *.alloy file there, including the image's default
+      # config.alloy.
+      - /etc/alloy/sourcehaven
+    environment:
+      PROMETHEUS_REMOTE_WRITE_URL: http://otel-lgtm:9090/api/v1/write
+      PROMETHEUS_OTLP_URL: http://otel-lgtm:9090/api/v1/otlp
+      # otel-lgtm's Tempo receives OTLP only on loopback, so traces go through its collector.
+      TRACES_OTLP_URL: http://otel-lgtm:4318
+      LOKI_PUSH_URL: http://otel-lgtm:3100/loki/api/v1/push
+      ALLOY_HOST: app-server
+      DEPLOYMENT_ENVIRONMENT: development
+      PROBE_URL: http://caddy:8080/
+      POSTGRES_MONITOR_DSN: postgresql://sourcehaven_monitor:${SOURCEHAVEN_MONITOR_ROLE_PASSWORD:-}@db:5432/${POSTGRES_DB}?sslmode=disable
+    volumes:
+      - ./deploy/observability/alloy/app-server/collect.alloy:/etc/alloy/sourcehaven/collect.alloy:ro
+      - ./deploy/observability/alloy/app-server/export.alloy:/etc/alloy/sourcehaven/export.alloy:ro
+      - ./deploy/observability/alloy/probe/probe.alloy:/etc/alloy/sourcehaven/probe.alloy:ro
+      # Docker log collection and cAdvisor. A known privilege: Alloy publishes no ports. The socket
+      # already gives root-equivalent access, so the read-only /sys and /var/lib/docker that
+      # cAdvisor needs for per-container statistics add no new access.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - alloy-data:/var/lib/alloy/data
+    mem_limit: 256m
+    restart: unless-stopped
+
+  otel-lgtm:
+    image: grafana/otel-lgtm:0.41.0
+    environment:
+      PROMETHEUS_EXTRA_ARGS: --storage.tsdb.retention.time=3d
+      LOKI_EXTRA_ARGS: -store.retention=72h -compactor.retention-enabled=true -compactor.delete-request-store=filesystem
+      # The backend worker deletes trace blocks older than this (Tempo 3.x).
+      TEMPO_EXTRA_ARGS: -backend-worker.compaction.block-retention=72h
+    ports:
+      - "127.0.0.1:3001:3000"
+    volumes:
+      - otel-lgtm-data:/data
+    mem_limit: 1600m
+    restart: unless-stopped
+
+volumes:
+  alloy-data:
+  otel-lgtm-data:

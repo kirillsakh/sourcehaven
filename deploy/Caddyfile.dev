@@ -1,6 +1,11 @@
 # Development routing over plain HTTP. No `encode` directive: compressing would buffer the
 # server-sent events of /api/conversations/*/turns; reverse_proxy flushes text/event-stream
 # responses immediately.
+{
+	# Record HTTP metrics for every site.
+	metrics
+}
+
 :8080 {
 	handle /api/* {
 		reverse_proxy api:8000
@@ -8,4 +13,10 @@
 	handle {
 		reverse_proxy web:3000
 	}
+}
+
+# Prometheus metrics for Alloy on the Compose network. Compose publishes only 8080, so this site and
+# the admin endpoint stay private.
+:2020 {
+	metrics
 }
