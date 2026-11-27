@@ -439,7 +439,7 @@ into `_seconds`, adds `_total` to counters and sets `job` from `service.name`, f
 - **Recording rules, as built:**
   - A stream that ends because of the model's length limit counts as `interrupted` (with an error
     code on the span), as the stored turn does.
-  - The answer, retrieval and ingestion stage durations are recorded only when the step succeeds.
+  - The retrieval and ingestion stage durations are recorded only when the step succeeds.
     Failures are counted, not timed.
 - **Queue gauges:** the worker reads the queue gauges with one cheap query each export interval.
   It runs as the maintenance role or through a narrow function, because the queue spans owners [B].
@@ -483,10 +483,11 @@ into `_seconds`, adds `_total` to counters and sets `job` from `service.name`, f
 - Host: Alloy's built-in node-exporter component.
 - Containers: Alloy's cAdvisor component, with the Docker socket mounted read-only. This is a known
   privilege: Alloy runs with a minimal configuration and no published ports [P].
-  - cAdvisor also needs `/sys` and `/var/lib/docker`, both read-only. Without them it sees only its
-    own container, on Linux as well as on Docker Desktop. The `/var/lib/docker` mount gives Alloy
-    direct file access to every volume (uploads, the database); the socket is already
-    root-equivalent, but the owner rules on it for M7 (§12.5).
+  - cAdvisor also needs `/sys` and, to register each container, its read-write layer id from
+    `/var/lib/docker/image/overlay2/layerdb/mounts`, both read-only. Without them it sees only its
+    own container, on Linux as well as on Docker Desktop. Only that directory is mounted, not all
+    of `/var/lib/docker`, which would give Alloy direct file access to every volume (uploads, the
+    database); cAdvisor's "disk" metrics, which read the layers, are disabled instead (§12.3).
   - Container labels are not stored, except the Compose service name, so the label set stays small.
 - **Postgres:**
   - Alloy's Postgres exporter component.
@@ -718,6 +719,9 @@ Findings that go with them:
 ### 12.3 Execution rulings that change behaviour
 
 - The JSON log's `stack` holds frames without source lines (§6.4).
+- A record that cannot be formatted is logged as one fixed JSON line (its class of error, nothing
+  from its message or arguments), and uncaught exceptions in the main thread and in threads go
+  through the JSON log, not the default stderr printout (§6.4).
 - The request log's `route` is resolved like OpenTelemetry's `http.route` (§6.4).
 - Database statement spans exist only inside an existing trace (§6.2).
 - A stream ending at the model's length limit counts as `interrupted` (§6.3).
@@ -729,7 +733,11 @@ Findings that go with them:
   feed, Gravatar, external snapshots and public dashboards are off (`grafana/grafana.env`).
 - Alloy runs with `--disable-reporting`, and its files are mounted in a subdirectory
   (`/etc/alloy/sourcehaven`), because `run /etc/alloy` also loads the image's own `config.alloy`.
-- cAdvisor needs `/sys` and `/var/lib/docker` read-only, besides the Docker socket (§6.5).
+- cAdvisor needs `/sys` and the overlay2 layer-id directory read-only, besides the Docker socket,
+  and runs with its "disk" metrics disabled; the whole `/var/lib/docker` is not mounted (§6.5).
+- Caddy drops visitors' `traceparent`, `tracestate` and `baggage` headers, because the api's
+  sampler follows an incoming parent: a visitor could otherwise choose the trace id or turn
+  sampling off.
 - Prometheus, Loki and Tempo's OTLP port are published only on `MONITORING_BIND_ADDRESS` (§4.1).
 
 ### 12.4 Measured limits
@@ -742,10 +750,10 @@ services: local overlay alloy 256m and `otel-lgtm` 1600m; monitoring server prom
 
 - **Owner decisions at M7:**
   - a file-backed queue for app metrics, traces and logs (§4.1);
-  - the `/var/lib/docker:ro` mount for Alloy (§6.5);
   - the dead-man's switch and the contact point (§4.1, §7).
 - **Deferred:** cost metrics and the cost alert (with M3's ledger), the upload-to-job trace link
   (owner decision), and Pyroscope (§1.2).
 - The operational steps and the rest of the M7 list (reboot ordering, Tailscale ACLs per port,
   passwords, plugin pins moving with the Grafana tag, re-measuring limits, optional Prometheus size
-  retention and `GOMEMLIMIT`) are in the runbook, `deploy/observability/README.md`.
+  retention and `GOMEMLIMIT`, checking that Docker's storage driver matches cAdvisor's layer-id
+  mount) are in the runbook, `deploy/observability/README.md`.

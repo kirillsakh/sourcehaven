@@ -7,6 +7,11 @@
 }
 
 :8080 {
+	# Trace context from visitors is dropped, so they cannot pick the trace id or turn sampling off.
+	request_header -traceparent
+	request_header -tracestate
+	request_header -baggage
+
 	handle /api/* {
 		reverse_proxy api:8000
 	}

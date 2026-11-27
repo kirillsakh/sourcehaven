@@ -105,13 +105,20 @@ prometheus.scrape "host" {
 	forward_to      = [prometheus.remote_write.default.receiver]
 }
 
-// cAdvisor reads the cgroup tree under /sys/fs/cgroup and the container layers under
-// /var/lib/docker, so the host's /sys and /var/lib/docker must be mounted at those paths. Container
-// labels become metric labels only for the Compose service name, keeping the label set small.
+// cAdvisor reads the cgroup tree under /sys/fs/cgroup and each container's read-write layer id
+// under /var/lib/docker/image/overlay2/layerdb/mounts, so the host's /sys and that directory are
+// mounted at the same paths. The rest of /var/lib/docker is not, so the "disk" metrics (container
+// file-system usage, which would read the layers themselves) are disabled on top of cAdvisor's
+// default list. Container labels become metric labels only for the Compose service name, keeping
+// the label set small.
 prometheus.exporter.cadvisor "containers" {
 	docker_only                  = true
 	store_container_labels       = false
 	allowlisted_container_labels = ["com.docker.compose.service"]
+	disabled_metrics             = [
+		"advtcp", "cpu_topology", "cpuset", "disk", "hugetlb", "memory_numa", "process",
+		"referenced_memory", "resctrl", "sched", "tcp", "udp",
+	]
 }
 
 prometheus.scrape "containers" {

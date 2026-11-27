@@ -108,8 +108,12 @@ back, run the command without `compose.observability.yaml`.
 The path from a latency spike to the log lines of one slow answer:
 
 1. Upload a document from [`docs/demo/`](docs/demo/) and ask a few questions. With the fake
-   provider, generation is instant. For a slow answer, run `docker pause sourcehaven-embeddings-1`
-   while a question is being asked, wait a few seconds, then `docker unpause` it.
+   provider, generation is instant. For a slow answer, pause the embeddings service while a
+   question is being asked, wait a few seconds, then run the same command with `unpause`:
+
+   ```sh
+   docker compose -f compose.yaml -f compose.dev.yaml -f compose.observability.yaml pause embeddings
+   ```
 2. Open **Sourcehaven overview** and find **Time to first token p95**. Dots on the chart are
    exemplars: real requests behind the number.
 3. Click the dot of the slow answer, then open its trace in Tempo. Each step of the question is a
@@ -119,16 +123,18 @@ The path from a latency spike to the log lines of one slow answer:
    same trace id.
 5. If no exemplar shows, use the **Slowest answers (traces)** table on the same dashboard: it lists
    the slowest `qa.answer` traces and opens them the same way.
-6. For an alert, run `docker stop sourcehaven-embeddings-1`. After about five minutes **TEI not
-   ready** fires under Alerting (and the **Firing alerts** panel). Start the container again and it
-   resolves. **Ingestion stuck** should stay quiet.
+6. For an alert, run the same command with `stop embeddings`. After about five minutes **TEI not
+   ready** fires under Alerting (and the **Firing alerts** panel). **Site down** fires too, after
+   about two minutes, because the readiness probe checks TEI. Run it with `start embeddings` and
+   both resolve. **Ingestion stuck** should stay quiet.
 
 Screenshots of the dashboards and the trace view will be added here.
 
 ### Local limitations
 
 - Host and container metrics are those of Docker Desktop's Linux VM, not of your machine.
-  Figures per container do work (Alloy mounts `/sys` and `/var/lib/docker` read-only for cAdvisor).
+  Figures per container do work (Alloy mounts `/sys` and Docker's layer-id directory read-only for
+  cAdvisor; container file-system usage is not collected).
 - The panels under "Received by the monitoring server" on the monitoring dashboard stay empty
   locally, because the all-in-one image does not expose its backends' own metrics. The public-site
   probe is a check of the local Caddy.

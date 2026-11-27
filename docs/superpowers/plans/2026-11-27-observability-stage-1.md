@@ -1561,7 +1561,8 @@ Expected: `observability config check passed`
   - The demo path of Task 11 Step 4 works.
   - `probe_success` is present, and the alert rules are listed without errors.
   - Stopping the monitoring stack for 2 minutes and restarting it loses no app-side metrics,
-    because Alloy's WAL replays them. Check with a `sourcehaven_answers_total` range query.
+    because Alloy retries their export from memory for about five minutes. Check with a
+    `sourcehaven_answers_total` range query.
     - *Correction after the run:* the write-ahead log replays only scraped metrics (remote write).
       App metrics, traces and logs are retried from memory for about five minutes. The 2-minute
       outage lost nothing, but a longer one or an Alloy restart would. See the design's §4.1.

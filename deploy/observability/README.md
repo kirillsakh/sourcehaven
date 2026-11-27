@@ -105,14 +105,22 @@ M7 writes the production Compose file. The observability parts it needs:
 - **Caddy:** the production Caddyfile needs the global `metrics` option and an unpublished
   `:2020 { metrics }` site, as in `deploy/Caddyfile.dev`. Publish only 443. Keep the admin endpoint
   private. Alloy scrapes `caddy:2020`.
+- **Incoming trace context:** the public site must drop visitors' `traceparent`, `tracestate` and
+  `baggage` headers with `request_header -traceparent`, `request_header -tracestate` and
+  `request_header -baggage`, as `deploy/Caddyfile.dev` does. The api's sampler follows the
+  parent's decision, so a visitor could otherwise choose the trace id or turn sampling off.
 - **Host and container metrics:** mount the host's `/proc`, `/sys` and `/` read-only at
   `/host/proc`, `/host/sys` and `/host/root` and set `HOST_PROC`, `HOST_SYS` and `HOST_ROOT` to
   them, so the node exporter reports the host rather than the container. cAdvisor reads fixed
-  paths, so also mount `/sys` at `/sys` and `/var/lib/docker` at `/var/lib/docker`, both read-only.
-- **Decision for M7: `/var/lib/docker:ro`.** Without it cAdvisor sees only its own container. With
-  it Alloy can read the files of every Docker volume, including uploads and the Postgres data
-  directory. The Docker socket that Alloy already mounts is root-equivalent, so this adds no new
-  power, but it is a deliberate privilege. The owner rules on it when M7 is built.
+  paths, so also mount `/sys` at `/sys` and `/var/lib/docker/image/overlay2/layerdb/mounts` at the
+  same path, both read-only, as `compose.observability.yaml` does.
+- **Not `/var/lib/docker` as a whole.** cAdvisor needs only each container's layer id from that
+  directory to register it; its "disk" metrics, which would read the layers, are disabled in
+  `collect.alloy`. Mounting all of `/var/lib/docker` would let Alloy read every volume, uploads
+  and the Postgres data directory included. The path assumes the `overlay2` storage driver: check
+  `docker info --format '{{.Driver}}'` on the app server. With another driver (the containerd
+  image store reports `overlayfs`) Alloy logs "failed to identify the read-write layer ID" and
+  the container panels stay empty; find the narrowest path that driver needs before widening it.
 - **Logs:** only the `api` and `worker` containers (and Alloy's own) are shipped. Caddy, Postgres
   and TEI logs are not, because they can contain IP addresses or statements.
 
@@ -205,7 +213,7 @@ alerting provisioning through the API in the otel-lgtm image, so restart the con
 - [ ] Real passwords everywhere `replace-me` appears.
 - [ ] Start the monitoring stack; check that all five dashboards show data.
 - [ ] The app server's Alloy, Caddy's `:2020` site, host mounts and the monitor role (section 3).
-- [ ] Owner decision: `/var/lib/docker:ro` for Alloy (section 3).
+- [ ] Docker's storage driver is `overlay2`, or cAdvisor's layer-id mount is adapted (section 3).
 - [ ] Owner decision: a file-backed queue for app telemetry (section 5).
 - [ ] Contact point and the dead-man's switch; every alert verified once (section 4).
 - [ ] Memory limits re-measured after hours of running; optional Prometheus size retention and

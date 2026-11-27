@@ -44,12 +44,13 @@ services:
       - ./deploy/observability/alloy/app-server/collect.alloy:/etc/alloy/sourcehaven/collect.alloy:ro
       - ./deploy/observability/alloy/app-server/export.alloy:/etc/alloy/sourcehaven/export.alloy:ro
       - ./deploy/observability/alloy/probe/probe.alloy:/etc/alloy/sourcehaven/probe.alloy:ro
-      # Docker log collection and cAdvisor. A known privilege: Alloy publishes no ports. The socket
-      # already gives root-equivalent access, so the read-only /sys and /var/lib/docker that
-      # cAdvisor needs for per-container statistics add no new access.
+      # Docker log collection and cAdvisor. A known privilege: Alloy publishes no ports, and the
+      # socket is root-equivalent. cAdvisor reads per-container statistics from /sys and, to
+      # register each container, its layer id from the overlay2 layerdb (ids only, no file
+      # contents). The rest of /var/lib/docker, volumes included, stays unmounted.
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /sys:/sys:ro
-      - /var/lib/docker:/var/lib/docker:ro
+      - /var/lib/docker/image/overlay2/layerdb/mounts:/var/lib/docker/image/overlay2/layerdb/mounts:ro
       - alloy-data:/var/lib/alloy/data
     mem_limit: 256m
     restart: unless-stopped

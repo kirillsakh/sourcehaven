@@ -4,8 +4,8 @@ Observability stage 1 of 2. Branch `observability/stage-1` (not merged, not push
 `36e5146..HEAD`: 17 implementation commits and the documentation commit that adds this file. Design
 `docs/superpowers/specs/2026-11-21-observability-design.md` (approved 2026-11-27, status now "stage 1
 built; M7 pending"), plan `docs/superpowers/plans/2026-11-27-observability-stage-1.md`. Executed
-subagent-driven (owner's choice): a fresh implementer and a reviewer per task, 13 tasks. A
-whole-branch review runs after this checkpoint, so this file may be amended.
+subagent-driven (owner's choice): a fresh implementer and a reviewer per task, 13 tasks. The
+whole-branch review ran after this checkpoint; its fix wave is recorded below.
 
 ## What was built
 
@@ -37,14 +37,14 @@ whole-branch review runs after this checkpoint, so this file may be amended.
   design updates (§12 of the observability design records the rulings; parent §12, §15 and §16
   updated).
 
-## Checks run (2026-11-27, sandbox disabled for Docker and the dev database)
+## Checks run (2026-11-27, after the review's fix wave; sandbox disabled for Docker and the database)
 
 | Command | Result |
 |---|---|
 | `uv run pre-commit run --all-files` | all hooks passed (run again just before the commit) |
-| `uv run pytest` | 416 passed, 171 deselected |
-| `uv run pytest -m integration` | 171 passed, 416 deselected |
-| `SOURCEHAVEN_TEST_TELEMETRY=on uv run pytest -m integration` | 170 passed, 1 skipped, 416 deselected. The skip is by design: `test_telemetry.py` skips the one test about the telemetry-off path. |
+| `uv run pytest` | 419 passed, 171 deselected |
+| `uv run pytest -m integration` | 171 passed, 419 deselected |
+| `SOURCEHAVEN_TEST_TELEMETRY=on uv run pytest -m integration` | 170 passed, 1 skipped, 419 deselected. The skip is by design: `test_telemetry.py` skips the one test about the telemetry-off path. |
 | `bash scripts/check-package.sh` | package check passed |
 | `bash scripts/check-observability.sh` | observability config check passed |
 
@@ -78,8 +78,14 @@ after hours of running (M7).
   so the slow answer (6 s) came from pausing the TEI container. `qa.generate` took about 9 ms.
 - **cAdvisor:** with only the Docker socket it sees one cgroup (its own), on Linux as well as Docker
   Desktop. With `/sys` and `/var/lib/docker` mounted read-only it reports every container (12 series
-  on Docker Desktop). `/var/lib/docker` gives Alloy direct file access to volumes: see the decisions
-  below.
+  on Docker Desktop). **Narrowed in the review's fix wave:** without `/var/lib/docker` cAdvisor
+  fails to register containers ("failed to identify the read-write layer ID", reading
+  `/var/lib/docker/image/overlay2/layerdb/mounts/<id>/mount-id`) and reports only the root cgroup.
+  Mounting just that `layerdb/mounts` directory (layer ids, no file contents) and disabling the
+  "disk" metric kind restored per-container memory, CPU and OOM series for every Compose service,
+  and the infrastructure dashboard's three container queries return them. Alloy no longer sees
+  volumes, so the owner decision on `/var/lib/docker:ro` is gone. The path assumes the `overlay2`
+  storage driver; M7 checks the server's driver (runbook section 3 and checklist).
 - **Tempo retention:** the pinned image has `-backend-worker.compaction.block-retention` (default
   336 h), now set to 72 h locally. The backend scheduler keeps its own 336 h default; that the
   worker's value governs deletion was not verified against Tempo's source.
@@ -105,15 +111,14 @@ after hours of running (M7).
 ## Owner decisions pending
 
 1. **A file-backed queue** for app metrics, traces and logs (or app metrics through remote write),
-   so that outages longer than five minutes lose nothing. Open for M7.
-2. **`/var/lib/docker:ro` for Alloy** on the app server (needed for per-container figures; it lets
-   Alloy read every volume). The Docker socket it already has is root-equivalent.
-3. **An optional delay in the fake provider**, so the demo can show a slow `qa.generate` without
+   so that outages longer than five minutes lose nothing. Open for M7. The review flagged the
+   in-memory otelcol queue again; it stays an owner decision.
+2. **An optional delay in the fake provider**, so the demo can show a slow `qa.generate` without
    pausing TEI. An app change; not in stage 1.
-4. **The local volume `sourcehaven-monitoring_grafana-data`** (about 400 MB) still holds the earlier
+3. **The local volume `sourcehaven-monitoring_grafana-data`** (about 400 MB) still holds the earlier
    auto-updated plugins (tempo 13.5.0 and others). It is scratch; delete it when convenient. Nothing
    uses it now.
-5. Not an owner decision, but to do: the CI job `integration` is now a matrix, so its checks are
+4. Not an owner decision, but to do: the CI job `integration` is now a matrix, so its checks are
    named `integration (off)` and `integration (on)`. **GitHub required status checks may need
    updating before the merge.**
 
@@ -127,17 +132,28 @@ after hours of running (M7).
   Tailscale ACLs per port, real passwords, plugin pins moving with the Grafana tag, memory
   re-measurement, optional Prometheus size retention and `GOMEMLIMIT`, the contact point and the
   dead-man's switch.
-- **Deferred review minors**, left open by the task reviews (fix opportunistically or in the
-  whole-branch review):
-  - *Robustness:* the database listener's `end_span` reads `conn.info`, which may revalidate an
-    invalidated connection and hide the original error; `db.query.text` is unbounded for
-    insertmanyvalues; no double-registration guard; stale spans end without error status; the
-    queue-stats query scans all jobs every 15 s; in-flight snapshot reads are not raced against stop;
-    a raising OpenTelemetry call before the answer's `try` would leave a turn `generating`.
-  - *Privacy-adjacent:* a bad `%`-format in a log call makes the standard library print the message
-    and arguments to stderr, which Docker ships to Alloy; request-log field values are unfiltered
-    beyond the field list; `extract_tb` reads source through `linecache` and frames are uncapped;
-    unhandled-exception 500s carry no `x-request-id`.
+- **Fixed in the whole-branch review's fix wave:**
+  - A record that cannot be formatted (a bad `%`-format) is now one fixed JSON line with its error
+    class, not the standard library's stderr printout of the message and arguments; uncaught
+    exceptions (main thread and threads) go through the JSON log as class name and frames.
+  - Caddy drops visitors' `traceparent`, `tracestate` and `baggage` headers (dev Caddyfile and the
+    runbook's production instruction), so a visitor cannot choose the trace id or unsample a trace.
+  - The CI matrix values are quoted strings (`"off"`, `"on"`) with `fail-fast: false`.
+  - Shutdown no longer flushes the meter provider before shutting it down (shutdown exports once
+    itself); the shutdown test's bound is now three timeouts.
+  - The design no longer says the answer duration is recorded only on success; the plan's Task 12
+    Expected line no longer credits the WAL; the README demo uses `docker compose ... embeddings`
+    and mentions that Site down fires with TEI down; cAdvisor's mount is narrowed (above).
+- **Deferred review minors**, still open (fix opportunistically):
+  - *Robustness:* the database listener's `handle_error` and `end_span` read `conn.info`, which may
+    revalidate an invalidated connection and hide the original error; `db.query.text` is unbounded
+    for insertmanyvalues; no double-registration guard; stale spans end without error status; the
+    queue-stats query scans all jobs every 15 s; in-flight snapshot reads are not raced against
+    stop; `_AnswerTelemetry` is built before the answer's `try`, so a raising OpenTelemetry call
+    there would leave a turn `generating`.
+  - *Privacy-adjacent:* request-log field values are unfiltered beyond the field list;
+    `extract_tb` reads source through `linecache` and frames are uncapped; unhandled-exception 500s
+    carry no `x-request-id` (the design's §6.2 accepts this).
   - *Local stack:* log discovery matches any Compose service named api, worker or alloy, not only
     this project's; the exporter `instance` label changes on every recreate; the Disk rule's
     right-hand side is not filtered like the dashboards; panel details (tokens per hour bars widen
@@ -146,17 +162,15 @@ after hours of running (M7).
     `Watchdog` filter in the alert-list panel is unverified in the UI.
   - *Tests:* several tests have weak or loose assertions (shutdown bound, instrument names only,
     bucket checks, a no-op control in the privacy test, a vacuous `advance(timedelta(0))`); unannotated
-    locals (`histogram =`, tuple unpacking, a walrus `data`); a private `logging._SysExcInfoType`;
-    the matrix values in `ci.yml` are quoted strings (YAML 1.1 booleans), with `fail-fast: false`.
+    locals (`histogram =`, a walrus `data`); a private `logging._SysExcInfoType`.
   - *Docs and config:* the `GF_PLUGINS_DISABLE_PLUGINS` line is over 100 characters (an environment
     value cannot wrap); the local `otel-lgtm` Grafana keeps its default plugin preinstall; the
     production probe host cannot reuse `export.alloy` unchanged (it runs on the monitoring server).
 
 ## Next
 
-1. Whole-branch review of `observability/stage-1`, fix what it finds (amend this checkpoint if it
-   changes anything), then merge into `main`. Push only with the owner's go-ahead, and check the CI
-   required checks first (see decision 5).
+1. Merge `observability/stage-1` into `main` (the whole-branch review and its fix wave are done).
+   Push only with the owner's go-ahead, and check the CI required checks first (see item 4).
 2. M2 piece 3: parser comparison (pdfplumber and pypdfium2 adapters behind `--parser`).
 
 To return a development machine to the plain stack after this work: run
@@ -164,6 +178,5 @@ To return a development machine to the plain stack after this work: run
 `otel-lgtm` with `docker compose -f compose.yaml -f compose.dev.yaml -f compose.observability.yaml
 stop alloy otel-lgtm`.
 
-CONTINUE FROM CHECKPOINT: run the whole-branch review of `observability/stage-1` (base `36e5146`),
-address its findings, then merge into `main` with the owner's go-ahead; after that start M2 piece 3,
-the parser comparison.
+CONTINUE FROM CHECKPOINT: merge `observability/stage-1` (base `36e5146`, review fixes applied) into
+`main` with the owner's go-ahead; after that start M2 piece 3, the parser comparison.
