@@ -152,6 +152,12 @@ async def test_monitor_role_reads_statistics_but_no_visitor_table(
     assert await role_attribute(admin, "sourcehaven_monitor", "rolcanlogin") is True
     assert await role_attribute(admin, "sourcehaven_monitor", "rolsuper") is False
     assert await role_attribute(admin, "sourcehaven_monitor", "rolbypassrls") is False
+    async with admin_connection(admin) as connection:
+        # pg_stat_database is readable by PUBLIC, so only membership proves the grant.
+        is_monitor: bool | None = await connection.scalar(
+            text("SELECT pg_has_role('sourcehaven_monitor', 'pg_monitor', 'member')")
+        )
+    assert is_monitor is True
 
     async with admin_connection(database_urls.monitor) as connection:
         databases: int | None = await connection.scalar(
