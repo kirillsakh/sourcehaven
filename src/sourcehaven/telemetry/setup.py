@@ -16,6 +16,7 @@ from opentelemetry.trace import NoOpTracerProvider, Tracer, TracerProvider
 
 from sourcehaven.config import Settings
 from sourcehaven.telemetry.instruments import Instruments, create_instruments
+from sourcehaven.telemetry.redaction import RedactingSpanExporter, metric_views
 
 ServiceName = Literal["sourcehaven-api", "sourcehaven-worker"]
 
@@ -100,7 +101,9 @@ def build_telemetry(
             "deployment.environment.name": settings.environment,
         }
     )
-    exporter: SpanExporter = span_exporter or OTLPSpanExporter(timeout=EXPORT_TIMEOUT_SECONDS)
+    exporter: SpanExporter = RedactingSpanExporter(
+        span_exporter or OTLPSpanExporter(timeout=EXPORT_TIMEOUT_SECONDS)
+    )
     span_processor: SpanProcessor = (
         SimpleSpanProcessor(exporter)
         if synchronous_export
@@ -121,6 +124,6 @@ def build_telemetry(
         export_interval_millis=METRIC_EXPORT_INTERVAL_MILLIS,
     )
     meter_provider: SdkMeterProvider = SdkMeterProvider(
-        metric_readers=[reader], resource=resource, shutdown_on_exit=False
+        metric_readers=[reader], resource=resource, views=metric_views(), shutdown_on_exit=False
     )
     return _telemetry_for(tracer_provider, meter_provider, enabled=True)
